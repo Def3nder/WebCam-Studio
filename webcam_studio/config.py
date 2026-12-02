@@ -30,6 +30,7 @@ class Config:
     autozoom: bool = True
     autozoom_zoom: int = 40   # 0..100, more = tighter on the head
     autozoom_speed: int = 40  # 0..100, more = faster following
+    autozoom_background_image: bool = False  # also zoom the background picture (False = only the person)
 
     light: bool = True
     light_target: float = 0.5    # desired mean brightness of the person (0..1)

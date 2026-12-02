@@ -65,6 +65,9 @@ In der Videokonferenz-App als Kamera **„OBS Virtual Camera“** auswählen.
   doppelten Backslash verwenden, z. B. `"C:/Bilder/hintergrund.jpg"` oder `"C:\\Bilder\\hintergrund.jpg"`.
 - `blur_strength`: Stärke der Unschärfe (z. B. 10–50).
 - `autozoom_zoom` (0–100): wie eng auf den Kopf gezoomt wird. `autozoom_speed` (0–100): wie schnell nachgeführt wird.
+- `autozoom_background_image`: `false` (Standard) zoomt nur dich, das Hintergrundbild bleibt fest und vollständig
+  sichtbar. `true` zoomt das Hintergrundbild mit, wie eine echte Kamera. Der weichgezeichnete echte Hintergrund
+  (`b`) wird immer mitgezoomt.
 - `light_target` (0–1): gewünschte Helligkeit, `light_strength` (0–1): wie stark aufgehellt wird.
 - `logo_image`: PNG mit transparentem Hintergrund; `logo_position`: `top-left`, `top-right`, `bottom-left`, `bottom-right`.
 - `nametag_name`, `nametag_title`, `nametag_position`: Namensschild.

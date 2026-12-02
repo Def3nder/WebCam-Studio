@@ -55,25 +55,30 @@ class Pipeline:
         original = to_rgb_float(frame_bgr)
         foreground = self.light(original, alpha, c.light_target, c.light_strength) if c.light else original
 
-        if c.background_mode == "blur":
-            background = blurred_background(frame_bgr, alpha, c.blur_strength)
-            image = composite(foreground, background, alpha)
-        elif c.background_mode == "image":
-            background = self.background_image.get(c.resolve(c.background_image), W, H) if c.background_image else None
-            if background is None:
-                background = blurred_background(frame_bgr, alpha, c.blur_strength)
-            image = composite(foreground, background, alpha)
-        else:
-            image = composite(foreground, original, alpha) if c.light else original
-
         out_w, out_h = c.output_width, c.output_height
+        view = None  # camera -> output transform of the auto-zoom
         if c.autozoom:
             x, y, w, h = self.zoom.update(small_alpha, W, H, out_w / out_h, c.autozoom_zoom, c.autozoom_speed)
-            # Sub-pixel crop and scale in one step for smooth motion.
-            m = np.array([[out_w / w, 0, -x * out_w / w], [0, out_h / h, -y * out_h / h]], dtype=np.float32)
-            image = cv2.warpAffine(image, m, (out_w, out_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-        elif (W, H) != (out_w, out_h):
-            image = cv2.resize(image, (out_w, out_h), interpolation=cv2.INTER_AREA)
+            view = np.array([[out_w / w, 0, -x * out_w / w], [0, out_h / h, -y * out_h / h]], dtype=np.float32)
+
+        picture = None
+        if c.background_mode == "image" and c.background_image:
+            # A static picture is laid out at output size when only the person is zoomed.
+            size = (out_w, out_h) if not c.autozoom_background_image else (W, H)
+            picture = self.background_image.get(c.resolve(c.background_image), *size)
+
+        if picture is not None and not c.autozoom_background_image:
+            # Zoom only the person: transform person and mask, then lay them over the unzoomed picture.
+            image = composite(self._to_output(foreground, view), picture, self._to_output(alpha, view))
+        else:
+            if picture is not None:
+                background = picture
+            elif c.background_mode in ("blur", "image"):  # "image" without a usable picture falls back to blur
+                background = blurred_background(frame_bgr, alpha, c.blur_strength)
+            else:
+                background = original
+            image = composite(foreground, background, alpha) if background is not original or c.light else original
+            image = self._to_output(image, view)
 
         image = np.ascontiguousarray(image)
         margin = max(out_h // 30, 8)
@@ -88,6 +93,16 @@ class Pipeline:
             blend_rgba(image, rgba, x, y)
 
         return cv2.convertScaleAbs(image, alpha=255.0)  # saturating float -> uint8
+
+    def _to_output(self, image: np.ndarray, view: np.ndarray | None) -> np.ndarray:
+        """Map a camera-sized image to the output: crop and scale for auto-zoom, else plain resize."""
+        out_size = (self.config.output_width, self.config.output_height)
+        if view is not None:
+            # Sub-pixel crop and scale in one step for smooth motion.
+            return cv2.warpAffine(image, view, out_size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        if image.shape[1::-1] != out_size:
+            return cv2.resize(image, out_size, interpolation=cv2.INTER_AREA)
+        return image
 
 
 def handle_key(key: int, pipeline: Pipeline, config_path: Path) -> bool:

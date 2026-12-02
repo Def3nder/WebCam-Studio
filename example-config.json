@@ -21,6 +21,7 @@
   "autozoom": true,
   "autozoom_zoom": 40,
   "autozoom_speed": 40,
+  "autozoom_background_image": false,
 
   "light": true,
   "light_target": 0.5,
