@@ -1,0 +1,7 @@
+# Python environment and caches (recreate with: py -3.12 -m venv .venv; .venv\Scripts\python.exe -m pip install -r requirements.txt)
+.venv/
+__pycache__/
+*.pyc
+
+# Downloaded AI model (see models/README.md)
+models/*.onnx

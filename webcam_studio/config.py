@@ -1,0 +1,62 @@
+import json
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+
+
+@dataclass
+class Config:
+    camera_index: int = 0
+    camera_width: int = 1280
+    camera_height: int = 720
+    fps: int = 30
+
+    output_width: int = 1280
+    output_height: int = 720
+    virtual_camera: bool = True
+    preview: bool = True
+
+    model_path: str = "models/rvm_mobilenetv3_fp32.onnx"
+    dml_device_id: int = 0
+    downsample_ratio: float = 0.25
+
+    background_mode: str = "blur"  # "none" | "blur" | "image"
+    blur_strength: int = 25
+    background_image: str = ""
+
+    autozoom: bool = True
+    autozoom_zoom: int = 40   # 0..100, more = tighter on the head
+    autozoom_speed: int = 40  # 0..100, more = faster following
+
+    light: bool = True
+    light_target: float = 0.5    # desired mean brightness of the person (0..1)
+    light_strength: float = 0.7  # 0..1
+
+    logo: bool = False
+    logo_image: str = ""
+    logo_position: str = "top-right"
+    logo_width: float = 0.12     # fraction of the output width
+    logo_opacity: float = 0.9
+
+    nametag: bool = False
+    nametag_name: str = "Vorname Nachname"
+    nametag_title: str = "Titel / Firma"
+    nametag_position: str = "bottom-left"
+
+    def resolve(self, value: str) -> Path:
+        path = Path(value)
+        return path if path.is_absolute() else PROJECT_DIR / path
+
+
+def load_config(path: Path) -> Config:
+    known = {f.name for f in fields(Config)}
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    unknown = sorted(set(data) - known)
+    if unknown:
+        raise SystemExit(f"Unbekannte Einstellung(en) in {path.name}: {', '.join(unknown)}")
+    return Config(**data)
+
+
+def save_config(config: Config, path: Path) -> None:
+    path.write_text(json.dumps(asdict(config), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

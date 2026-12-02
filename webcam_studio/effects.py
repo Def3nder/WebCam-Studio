@@ -1,0 +1,174 @@
+"""Background, lighting and overlay effects. All images are RGB."""
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+FONT_DIR = Path("C:/Windows/Fonts")
+
+
+# --- background -------------------------------------------------------------
+
+def to_rgb_float(frame_bgr: np.ndarray) -> np.ndarray:
+    rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+    return rgb.astype(np.float32) * np.float32(1.0 / 255.0)
+
+
+def blurred_background(frame_bgr: np.ndarray, alpha: np.ndarray, strength: int) -> np.ndarray:
+    """Blur the scene without letting the person bleed into it.
+
+    Normalized convolution: blur (frame * background-mask) and divide by the
+    blurred mask, so the area behind the person is filled from its surroundings.
+    Works on a quarter-size image; returns full-size RGB float32.
+    """
+    h, w = frame_bgr.shape[:2]
+    sw, sh = max(w // 4, 1), max(h // 4, 1)
+    small = to_rgb_float(cv2.resize(frame_bgr, (sw, sh), interpolation=cv2.INTER_AREA))
+    mask = cv2.resize(1.0 - alpha, (sw, sh), interpolation=cv2.INTER_AREA)
+    sigma = max(strength, 1) / 4.0
+    num = cv2.GaussianBlur(small * mask[..., None], (0, 0), sigma)
+    den = cv2.GaussianBlur(mask, (0, 0), sigma)[..., None]
+    # Where there is no background at all nearby, fall back to a plain blur.
+    plain = cv2.GaussianBlur(small, (0, 0), sigma)
+    blurred = np.where(den > 0.05, num / np.maximum(den, 1e-4), plain)
+    return cv2.resize(blurred, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+class ImageBackground:
+    def __init__(self):
+        self._path: str | None = None
+        self._size: tuple[int, int] | None = None
+        self._image: np.ndarray | None = None
+
+    def get(self, path: Path, width: int, height: int) -> np.ndarray | None:
+        key = str(path)
+        if self._path != key or self._size != (width, height):
+            bgr = cv2.imread(key, cv2.IMREAD_COLOR)
+            if bgr is None:
+                self._path, self._size, self._image = key, (width, height), None
+                return None
+            self._image = cover_resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), width, height).astype(np.float32) / 255.0
+            self._path, self._size = key, (width, height)
+        return self._image
+
+
+def cover_resize(image: np.ndarray, width: int, height: int) -> np.ndarray:
+    """Scale to fill width x height and crop the overflow centrally."""
+    h, w = image.shape[:2]
+    scale = max(width / w, height / h)
+    nw, nh = int(round(w * scale)), int(round(h * scale))
+    resized = cv2.resize(image, (nw, nh), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+    x, y = (nw - width) // 2, (nh - height) // 2
+    return resized[y:y + height, x:x + width]
+
+
+def composite(foreground: np.ndarray, background: np.ndarray, alpha: np.ndarray) -> np.ndarray:
+    """Per-pixel mix: alpha * foreground + (1 - alpha) * background (multi-threaded in OpenCV)."""
+    return cv2.blendLinear(foreground, background, alpha, 1.0 - alpha)
+
+
+# --- lighting ---------------------------------------------------------------
+
+class LightEnhancer:
+    """Brighten a dark person towards a target brightness with a smoothed gamma curve."""
+
+    def __init__(self):
+        self.gamma = 1.0
+
+    def __call__(self, foreground: np.ndarray, alpha: np.ndarray, target: float, strength: float) -> np.ndarray:
+        small_fg = foreground[::8, ::8]
+        small_a = alpha[::8, ::8]
+        person = small_a > 0.5
+        if person.sum() > 50:
+            luma = small_fg[..., 0] * 0.299 + small_fg[..., 1] * 0.587 + small_fg[..., 2] * 0.114
+            mean = float(np.clip(luma[person].mean(), 0.02, 0.98))
+            wanted = np.log(np.clip(target, 0.05, 0.95)) / np.log(mean)
+            wanted = float(np.clip(wanted, 0.45, 1.0))  # only brighten, never darken
+            wanted = 1.0 + (wanted - 1.0) * float(np.clip(strength, 0.0, 1.0))
+            self.gamma += (wanted - self.gamma) * 0.05  # slow, flicker-free adaptation
+        if abs(self.gamma - 1.0) < 0.01:
+            return foreground
+        return cv2.pow(np.maximum(foreground, 0.0, out=foreground), self.gamma)
+
+
+# --- overlays ---------------------------------------------------------------
+
+def blend_rgba(dst: np.ndarray, rgba: np.ndarray, x: int, y: int, opacity: float = 1.0) -> None:
+    """Alpha-blend an RGBA uint8 image onto a float32 RGB image in place."""
+    h, w = rgba.shape[:2]
+    H, W = dst.shape[:2]
+    x0, y0, x1, y1 = max(x, 0), max(y, 0), min(x + w, W), min(y + h, H)
+    if x0 >= x1 or y0 >= y1:
+        return
+    patch = rgba[y0 - y:y1 - y, x0 - x:x1 - x].astype(np.float32) / 255.0
+    a = patch[..., 3:4] * opacity
+    region = dst[y0:y1, x0:x1]
+    region += a * (patch[..., :3] - region)
+
+
+def place(position: str, w: int, h: int, W: int, H: int, margin: int) -> tuple[int, int]:
+    vertical, horizontal = position.split("-")
+    x = margin if horizontal == "left" else W - w - margin
+    y = margin if vertical == "top" else H - h - margin
+    return x, y
+
+
+class Logo:
+    def __init__(self):
+        self._key = None
+        self._rgba: np.ndarray | None = None
+
+    def get(self, path: Path, out_width: int, fraction: float) -> np.ndarray | None:
+        key = (str(path), out_width, fraction)
+        if self._key != key:
+            self._key = key
+            self._rgba = None
+            if path.is_file():
+                img = Image.open(path).convert("RGBA")
+                width = max(int(out_width * fraction), 8)
+                height = max(int(img.height * width / img.width), 1)
+                self._rgba = np.array(img.resize((width, height), Image.LANCZOS))
+        return self._rgba
+
+
+class NameTag:
+    def __init__(self):
+        self._key = None
+        self._rgba: np.ndarray | None = None
+
+    def get(self, name: str, title: str, out_height: int) -> np.ndarray:
+        key = (name, title, out_height)
+        if self._key != key:
+            self._key = key
+            self._rgba = self._render(name, title, out_height)
+        return self._rgba
+
+    @staticmethod
+    def _font(names: list[str], size: int) -> ImageFont.ImageFont:
+        for n in names:
+            path = FONT_DIR / n
+            if path.exists():
+                return ImageFont.truetype(str(path), size)
+        return ImageFont.load_default()
+
+    def _render(self, name: str, title: str, out_height: int) -> np.ndarray:
+        name_font = self._font(["segoeuib.ttf", "arialbd.ttf"], max(out_height // 22, 12))
+        title_font = self._font(["segoeui.ttf", "arial.ttf"], max(out_height // 34, 10))
+        pad = max(out_height // 60, 6)
+        bar = max(out_height // 160, 3)
+        probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+        nb = probe.textbbox((0, 0), name, font=name_font)
+        tb = probe.textbbox((0, 0), title, font=title_font) if title else (0, 0, 0, 0)
+        width = max(nb[2], tb[2]) + 3 * pad + bar
+        height = (nb[3] - nb[1]) + ((tb[3] - tb[1]) + pad // 2 if title else 0) + 2 * pad
+        img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        draw.rounded_rectangle((0, 0, width - 1, height - 1), radius=pad, fill=(20, 24, 32, 200))
+        draw.rectangle((pad // 2, pad, pad // 2 + bar, height - pad), fill=(64, 156, 255, 255))
+        x = pad + bar + pad // 2
+        draw.text((x, pad - nb[1]), name, font=name_font, fill=(255, 255, 255, 255))
+        if title:
+            ty = pad + (nb[3] - nb[1]) + pad // 2 - tb[1]
+            draw.text((x, ty), title, font=title_font, fill=(200, 208, 220, 255))
+        return np.array(img)

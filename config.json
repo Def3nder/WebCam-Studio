@@ -1,0 +1,38 @@
+{
+  "camera_index": 0,
+  "camera_width": 1280,
+  "camera_height": 720,
+  "fps": 30,
+
+  "output_width": 1280,
+  "output_height": 720,
+  "virtual_camera": true,
+  "preview": true,
+
+  "model_path": "models/rvm_mobilenetv3_fp32.onnx",
+  "dml_device_id": 0,
+  "downsample_ratio": 0.25,
+
+  "background_mode": "blur",
+  "blur_strength": 25,
+  "background_image": "",
+
+  "autozoom": true,
+  "autozoom_zoom": 40,
+  "autozoom_speed": 40,
+
+  "light": true,
+  "light_target": 0.5,
+  "light_strength": 0.7,
+
+  "logo": false,
+  "logo_image": "",
+  "logo_position": "top-right",
+  "logo_width": 0.12,
+  "logo_opacity": 0.9,
+
+  "nametag": false,
+  "nametag_name": "Vorname Nachname",
+  "nametag_title": "Titel / Firma",
+  "nametag_position": "bottom-left"
+}
