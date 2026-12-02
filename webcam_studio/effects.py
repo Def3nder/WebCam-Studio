@@ -35,21 +35,33 @@ def blurred_background(frame_bgr: np.ndarray, alpha: np.ndarray, strength: int) 
     return cv2.resize(blurred, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
+def soft_blur(image: np.ndarray, strength: int) -> np.ndarray:
+    """Plain blur matching blurred_background's look (same quarter-size scale and sigma)."""
+    h, w = image.shape[:2]
+    small = cv2.resize(image, (max(w // 4, 1), max(h // 4, 1)), interpolation=cv2.INTER_AREA)
+    small = cv2.GaussianBlur(small, (0, 0), max(strength, 1) / 4.0)
+    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
 class ImageBackground:
+    """Background picture, scaled to the requested size and optionally blurred.
+
+    The picture is static, so the result is computed once and reused until the
+    file, size or blur strength changes.
+    """
+
     def __init__(self):
-        self._path: str | None = None
-        self._size: tuple[int, int] | None = None
+        self._key: tuple | None = None
         self._image: np.ndarray | None = None
 
-    def get(self, path: Path, width: int, height: int) -> np.ndarray | None:
-        key = str(path)
-        if self._path != key or self._size != (width, height):
-            bgr = cv2.imread(key, cv2.IMREAD_COLOR)
-            if bgr is None:
-                self._path, self._size, self._image = key, (width, height), None
-                return None
-            self._image = cover_resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), width, height).astype(np.float32) / 255.0
-            self._path, self._size = key, (width, height)
+    def get(self, path: Path, width: int, height: int, blur: int = 0) -> np.ndarray | None:
+        key = (str(path), width, height, blur)
+        if self._key != key:
+            self._key, self._image = key, None
+            bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
+            if bgr is not None:
+                image = cover_resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), width, height).astype(np.float32) / 255.0
+                self._image = soft_blur(image, blur) if blur > 0 else image
         return self._image
 
 

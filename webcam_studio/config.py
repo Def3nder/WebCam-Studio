@@ -24,7 +24,8 @@ class Config:
     matting_height: int = 360        # mask resolution (0 = full camera resolution)
     downsample_ratio: float = 0.5    # model-internal scale, relative to matting_height
 
-    background_mode: str = "blur"  # "none" | "blur" | "image"
+    background_mode: str = "camera"  # "camera" (your real room) | "image" (background_image)
+    background_blur: bool = True     # blur the active background, whichever it is
     blur_strength: int = 25
     background_image: str = ""
 
@@ -73,7 +74,25 @@ def load_config(path: Path) -> Config:
     unknown = sorted(set(data) - known)
     if unknown:
         raise SystemExit(f"Unbekannte Einstellung(en) in {path.name}: {', '.join(unknown)}")
+    _upgrade_background(data)
+    if data.get("background_mode", "camera") not in ("camera", "image"):
+        raise SystemExit(f'background_mode in {path.name} muss "camera" oder "image" sein.')
     return Config(**data)
+
+
+def _upgrade_background(data: dict) -> None:
+    """Translate settings written before blur became a separate switch.
+
+    Earlier versions had one background_mode: "blur", "image" or "none". Blur now
+    applies to whichever background is active, so "blur" means the camera room
+    blurred and "none" the camera room sharp. An old "image" stays sharp, as it was.
+    """
+    legacy = {"blur": ("camera", True), "none": ("camera", False), "image": ("image", False)}
+    mode = data.get("background_mode")
+    if mode in legacy and "background_blur" not in data:
+        data["background_mode"], data["background_blur"] = legacy[mode]
+    elif mode in ("blur", "none"):
+        data["background_mode"] = "camera"
 
 
 def save_config(config: Config, path: Path) -> None:

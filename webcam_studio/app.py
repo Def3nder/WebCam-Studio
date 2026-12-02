@@ -16,7 +16,7 @@ from .framing import AutoZoom
 from .matting import Matting
 
 KEYS_HELP = (
-    "Tasten im Vorschaufenster: b = weichzeichnen, i = Hintergrundbild, n = Original-Hintergrund, "
+    "Tasten im Vorschaufenster: b = Hintergrund weichzeichnen an/aus, i = Hintergrundbild, n = echter Hintergrund, "
     "z = Auto-Zoom, +/- = Zoom, m = spiegeln, l = Licht, o = Logo, t = Namensschild, s = Einstellungen speichern, "
     "q = beenden"
 )
@@ -68,11 +68,13 @@ class Pipeline:
             x, y, w, h = self.zoom.update(small_alpha, W, H, out_w / out_h, c.autozoom_zoom, c.autozoom_speed)
             view = np.array([[out_w / w, 0, -x * out_w / w], [0, out_h / h, -y * out_h / h]], dtype=np.float32)
 
+        # The active background is the picture (mode "image") or the camera's own room; blur applies to either.
+        blur = c.blur_strength if c.background_blur else 0
         picture = None
         if c.background_mode == "image" and c.background_image:
             # A static picture is laid out at output size when only the person is zoomed.
             size = (out_w, out_h) if not c.autozoom_background_image else (W, H)
-            picture = self.background_image.get(c.resolve(c.background_image), *size)
+            picture = self.background_image.get(c.resolve(c.background_image), *size, blur=blur)
 
         if picture is not None and not c.autozoom_background_image:
             # Zoom only the person: transform person and mask, then lay them over the unzoomed picture.
@@ -80,8 +82,8 @@ class Pipeline:
         else:
             if picture is not None:
                 background = picture
-            elif c.background_mode in ("blur", "image"):  # "image" without a usable picture falls back to blur
-                background = blurred_background(frame_bgr, alpha, c.blur_strength)
+            elif blur:  # camera room (also the fallback when the picture cannot be read)
+                background = blurred_background(frame_bgr, alpha, blur)
             else:
                 background = original
             image = composite(foreground, background, alpha) if background is not original or c.light else original
@@ -117,11 +119,11 @@ def handle_key(key: int, pipeline: Pipeline, config_path: Path) -> bool:
     if key in (ord("q"), 27):
         return False
     if key == ord("b"):
-        c.background_mode = "blur"
+        c.background_blur = not c.background_blur
     elif key == ord("i"):
         c.background_mode = "image"
     elif key == ord("n"):
-        c.background_mode = "none"
+        c.background_mode = "camera"
     elif key == ord("z"):
         c.autozoom = not c.autozoom
         pipeline.zoom.reset()

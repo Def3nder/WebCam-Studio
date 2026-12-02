@@ -48,9 +48,9 @@ In der Videokonferenz-App als Kamera **„OBS Virtual Camera“** auswählen.
 
 | Taste | Wirkung |
 |---|---|
-| `b` | Hintergrund weichzeichnen |
-| `i` | Hintergrundbild (`background_image`) |
-| `n` | Originalhintergrund |
+| `b` | aktiven Hintergrund weichzeichnen an/aus (echter Raum oder Hintergrundbild) |
+| `i` | Hintergrundbild (`background_image`) verwenden |
+| `n` | echten Hintergrund (deinen Raum) verwenden |
 | `z` | Auto-Zoom an/aus |
 | `+` / `-` | stärker / schwächer zoomen |
 | `m` | Webcam-Bild spiegeln an/aus (Hintergrundbild, Logo und Namensschild bleiben ungespiegelt) |
@@ -65,13 +65,16 @@ In der Videokonferenz-App als Kamera **„OBS Virtual Camera“** auswählen.
 - `mirror`: Webcam-Bild spiegeln (`true`/`false`). Gespiegelt wird nur das Kamerabild samt echtem Raum;
   Hintergrundbild, Logo und Namensschild bleiben unverändert. Viele Videokonferenz-Apps spiegeln deine
   eigene Vorschau ohnehin, die anderen Teilnehmer sehen dich aber ungespiegelt.
+- `background_mode`: `"camera"` (dein echter Raum) oder `"image"` (dein Hintergrundbild).
+- `background_blur`: `true`/`false` – zeichnet den gerade aktiven Hintergrund weich, egal ob Raum oder Bild.
+  Ältere Einstellungen (`"blur"`, `"none"`) werden automatisch übernommen.
 - `background_image`: Pfad zu einem eigenen Hintergrundbild (JPG/PNG). In Pfaden einen normalen Schrägstrich oder
   doppelten Backslash verwenden, z. B. `"C:/Bilder/hintergrund.jpg"` oder `"C:\\Bilder\\hintergrund.jpg"`.
 - `blur_strength`: Stärke der Unschärfe (z. B. 10–50).
 - `autozoom_zoom` (0–100): wie eng auf den Kopf gezoomt wird. `autozoom_speed` (0–100): wie schnell nachgeführt wird.
 - `autozoom_background_image`: `false` (Standard) zoomt nur dich, das Hintergrundbild bleibt fest und vollständig
-  sichtbar. `true` zoomt das Hintergrundbild mit, wie eine echte Kamera. Der weichgezeichnete echte Hintergrund
-  (`b`) wird immer mitgezoomt.
+  sichtbar. `true` zoomt das Hintergrundbild mit, wie eine echte Kamera. Der echte Raum (`n`) wird immer
+  mitgezoomt.
 - `light_target` (0–1): gewünschte Helligkeit, `light_strength` (0–1): wie stark aufgehellt wird.
 - `logo_image`: PNG mit transparentem Hintergrund; `logo_position`: `top-left`, `top-right`, `bottom-left`, `bottom-right`.
 - `nametag_name`, `nametag_title`, `nametag_position`: Namensschild.
