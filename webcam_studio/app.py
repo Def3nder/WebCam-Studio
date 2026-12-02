@@ -8,6 +8,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .cameras import FrameGrabber, list_camera_names, open_camera
 from .config import PROJECT_DIR, Config, load_config, save_config
 from .effects import (ImageBackground, LightEnhancer, Logo, NameTag, blend_rgba, blurred_background, composite, place,
                       to_rgb_float)
@@ -32,14 +33,27 @@ class Pipeline:
 
     def process(self, frame_bgr: np.ndarray) -> np.ndarray:
         """Matting and rendering in one step (used for single images)."""
-        return self.render(frame_bgr, *self.matting(frame_bgr))
+        return self.render(frame_bgr, self.matte(frame_bgr))
 
-    def render(self, frame_bgr: np.ndarray, fgr: np.ndarray, alpha: np.ndarray) -> np.ndarray:
-        """Return the finished output frame as RGB uint8."""
+    def matte(self, frame_bgr: np.ndarray) -> np.ndarray:
+        """Person mask at the reduced matting resolution (like VCam, which matts at 180-360 px height)."""
+        H, W = frame_bgr.shape[:2]
+        mh = self.config.matting_height
+        if 0 < mh < H:
+            mw = max(2, int(round(W * mh / H / 2)) * 2)
+            frame_bgr = cv2.resize(frame_bgr, (mw, mh), interpolation=cv2.INTER_AREA)
+        return self.matting(frame_bgr)
+
+    def render(self, frame_bgr: np.ndarray, small_alpha: np.ndarray) -> np.ndarray:
+        """Return the finished output frame as RGB uint8. The person itself stays at full camera resolution."""
         c = self.config
         H, W = frame_bgr.shape[:2]
+        alpha = small_alpha
+        if alpha.shape != (H, W):
+            alpha = cv2.resize(alpha, (W, H), interpolation=cv2.INTER_LINEAR)
 
-        foreground = self.light(fgr, alpha, c.light_target, c.light_strength) if c.light else fgr
+        original = to_rgb_float(frame_bgr)
+        foreground = self.light(original, alpha, c.light_target, c.light_strength) if c.light else original
 
         if c.background_mode == "blur":
             background = blurred_background(frame_bgr, alpha, c.blur_strength)
@@ -50,12 +64,11 @@ class Pipeline:
                 background = blurred_background(frame_bgr, alpha, c.blur_strength)
             image = composite(foreground, background, alpha)
         else:
-            original = to_rgb_float(frame_bgr)
             image = composite(foreground, original, alpha) if c.light else original
 
         out_w, out_h = c.output_width, c.output_height
         if c.autozoom:
-            x, y, w, h = self.zoom.update(alpha[::4, ::4], W, H, out_w / out_h, c.autozoom_zoom, c.autozoom_speed)
+            x, y, w, h = self.zoom.update(small_alpha, W, H, out_w / out_h, c.autozoom_zoom, c.autozoom_speed)
             # Sub-pixel crop and scale in one step for smooth motion.
             m = np.array([[out_w / w, 0, -x * out_w / w], [0, out_h / h, -y * out_h / h]], dtype=np.float32)
             image = cv2.warpAffine(image, m, (out_w, out_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
@@ -75,17 +88,6 @@ class Pipeline:
             blend_rgba(image, rgba, x, y)
 
         return cv2.convertScaleAbs(image, alpha=255.0)  # saturating float -> uint8
-
-
-def open_camera(config: Config) -> cv2.VideoCapture:
-    cap = cv2.VideoCapture(config.camera_index, cv2.CAP_DSHOW)
-    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, config.camera_width)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config.camera_height)
-    cap.set(cv2.CAP_PROP_FPS, config.fps)
-    if not cap.isOpened():
-        raise SystemExit(f"Kamera {config.camera_index} lässt sich nicht öffnen. Mit --list-cameras die Nummer prüfen.")
-    return cap
 
 
 def handle_key(key: int, pipeline: Pipeline, config_path: Path) -> bool:
@@ -123,8 +125,10 @@ def run(config: Config, config_path: Path) -> None:
         print(f"KI läuft auf der Grafikkarte {config.dml_device_id}.")
     else:
         print(f"Grafikkarte {config.dml_device_id} nicht verfügbar – KI läuft langsamer auf der CPU.")
-    cap = open_camera(config)
-    print(f"Kamera: {int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))}")
+    names = list_camera_names()
+    name = names[config.camera_index] if config.camera_index < len(names) else f"Nummer {config.camera_index}"
+    cap = open_camera(config.camera_index, config.camera_width, config.camera_height, config.fps)
+    print(f"Kamera: {name}, {int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))}")
 
     virtual_cam = None
     if config.virtual_camera:
@@ -139,18 +143,22 @@ def run(config: Config, config_path: Path) -> None:
     if config.preview:
         print(KEYS_HELP)
 
-    # Camera + AI run in a worker thread while this thread composes the previous
-    # frame. ONNX Runtime and OpenCV release the GIL, so both stages overlap.
+    # Three overlapping stages: a camera thread keeps the newest frame, a worker
+    # thread runs the AI on it, and this thread composes and outputs the result.
+    # ONNX Runtime and OpenCV release the GIL, so the stages run in parallel.
+    grabber = FrameGrabber(cap)
     matted: queue.Queue = queue.Queue(maxsize=1)
     stop = threading.Event()
 
-    def capture_and_matte() -> None:
+    def matte_frames() -> None:
+        seq = 0
         try:
             while not stop.is_set():
-                ok, frame = cap.read()
-                if not ok:
+                got = grabber.next_frame(seq, timeout=15.0 if seq == 0 else 5.0)
+                if got is None:
                     break
-                result = (frame, *pipeline.matting(frame))
+                seq, frame = got
+                result = (frame, pipeline.matte(frame))
                 try:
                     matted.put(result, timeout=1.0)
                 except queue.Full:
@@ -160,26 +168,31 @@ def run(config: Config, config_path: Path) -> None:
         finally:
             matted.put(None)
 
-    worker = threading.Thread(target=capture_and_matte, name="matting", daemon=True)
+    worker = threading.Thread(target=matte_frames, name="matting", daemon=True)
     worker.start()
 
-    frames, started = 0, time.perf_counter()
+    frames, started, camera_mark = 0, time.perf_counter(), 0
     try:
         while True:
             item = matted.get()
             if item is None:
-                print("Kein Bild von der Kamera.")
+                print("\nDie Kamera liefert keine Bilder. Benutzt ein anderes Programm sie exklusiv,"
+                      " oder ist es die falsche Nummer (--list-cameras)?")
                 break
             out = pipeline.render(*item)
             if virtual_cam is not None:
                 virtual_cam.send(out)
             frames += 1
-            if frames % 60 == 0:
-                fps = frames / (time.perf_counter() - started)
-                print(f"\r{fps:5.1f} Bilder/s", end="", flush=True)
+            if frames % 60 == 0:  # current rates over the last 60 output frames, not averages since start
+                now = time.perf_counter()
+                camera_rate = (grabber.frames_read - camera_mark) / (now - started)
+                print(f"\rAusgabe {60 / (now - started):5.1f} Bilder/s   Kamera {camera_rate:5.1f} Bilder/s",
+                      end="", flush=True)
+                started, camera_mark = now, grabber.frames_read
             if config.preview:
                 cv2.imshow("Webcam Studio", cv2.cvtColor(out, cv2.COLOR_RGB2BGR))
-                if not handle_key(cv2.waitKey(1) & 0xFF, pipeline, config_path):
+                # pollKey does not wait; waitKey(1) sleeps up to 15.6 ms on Windows (timer granularity).
+                if not handle_key(cv2.pollKey() & 0xFF, pipeline, config_path):
                     break
             elif virtual_cam is not None:
                 virtual_cam.sleep_until_next_frame()
@@ -189,26 +202,27 @@ def run(config: Config, config_path: Path) -> None:
         print()
         stop.set()
         worker.join(timeout=2.0)
-        cap.release()
+        if grabber.stop():  # releasing while a camera read hangs would block the exit
+            cap.release()
         if virtual_cam is not None:
             virtual_cam.close()
         cv2.destroyAllWindows()
 
 
 def list_cameras() -> None:
-    print("Gefundene Kameras (Nummer: Auflösung). Virtuelle Kameras wie „OBS Virtual Camera“")
-    print("erscheinen hier auch. Probiere eine Nummer mit --camera N aus; im Vorschaufenster siehst du, ob es deine Webcam ist.")
-    for index in range(6):
-        cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
-        if cap.isOpened():
-            ok, frame = cap.read()
-            size = f"{frame.shape[1]}x{frame.shape[0]}" if ok else "kein Bild"
-            print(f"  {index}: {size}")
-        cap.release()
+    names = list_camera_names()
+    if not names:
+        print("Keine Kameras gefunden (oder Windows lieferte keine Namen).")
+        return
+    print("Kameras (Nummer für --camera bzw. camera_index):")
+    for index, name in enumerate(names):
+        print(f"  {index}: {name}")
 
 
 def benchmark(config: Config) -> None:
-    frame = np.random.randint(0, 256, (config.camera_height, config.camera_width, 3), dtype=np.uint8)
+    height = config.matting_height or config.camera_height
+    width = int(round(config.camera_width * height / config.camera_height))
+    frame = np.random.randint(0, 256, (height, width, 3), dtype=np.uint8)
     for device in range(3):
         try:
             m = Matting(config.resolve(config.model_path), device, config.downsample_ratio)

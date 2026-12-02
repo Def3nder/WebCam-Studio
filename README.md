@@ -66,21 +66,29 @@ In der Videokonferenz-App als Kamera **„OBS Virtual Camera“** auswählen.
 - `nametag_name`, `nametag_title`, `nametag_position`: Namensschild.
 - `dml_device_id`: Grafikkarte für die KI (`0`, `1`, …). Welche Nummer welche Karte ist und wie schnell sie ist,
   zeigt `--benchmark`.
+- `matting_height`: Auflösung, in der die KI die Person erkennt (Standard 360; `0` = volle Kameraauflösung).
+  Die Person selbst bleibt immer in voller Auflösung scharf.
 - `preview`: `false` schaltet das Vorschaufenster ab.
 
 ## Geschwindigkeit
 
-Gemessen mit 1280×720 und eingeschalteten Effekten:
+Gemessen mit einer echten Webcam (1280×720, 30 Bilder/s), Vorschau und virtueller Kamera:
 
 | Grafikkarte | Bilder pro Sekunde |
 |---|---|
-| NVIDIA-Grafikkarte (Turing-Generation) | ca. 34–36 |
-| Intel-Prozessorgrafik (UHD) | ca. 15–19 (kleinere Kameraauflösung hilft etwas) |
+| NVIDIA-Grafikkarte (Turing-Generation) | ca. 22–25 |
+
+Die Statuszeile zeigt getrennt, wie viele Bilder die Kamera liefert und wie viele ausgegeben werden.
+Liefert die Kamera deutlich weniger als 30, hilft meist mehr Licht (Webcams belichten im Dunkeln länger)
+oder das Beenden anderer Programme, die dieselbe Kamera benutzen.
+
+Kamerazugriff über Media Foundation: Mehrere Programme können sich die Kamera teilen.
 
 ## Wie es funktioniert
 
 1. Kamerabild holen (`app.py`).
-2. **Freistellen** mit dem KI-Modell *Robust Video Matting* (`matting.py`), über DirectML auf der Grafikkarte.
+2. **Freistellen** mit dem KI-Modell *Robust Video Matting* (`matting.py`), über DirectML auf der Grafikkarte,
+   in reduzierter Auflösung (`matting_height`). Die Maske wird auf volle Größe gestreckt.
    Das Modell merkt sich Informationen aus den vorherigen Bildern, dadurch flackern die Kanten kaum.
 3. **Licht**: Die Helligkeit der Person wird gemessen und mit einer sanft nachgeführten Gammakurve angehoben (`effects.py`).
 4. **Hintergrund**: weichzeichnen, ohne dass die Person in die Unschärfe „ausläuft“, oder durch ein Bild ersetzen.
@@ -88,7 +96,7 @@ Gemessen mit 1280×720 und eingeschalteten Effekten:
    Totzone gegen Wackeln und gleitender Durchschnitt für weiche Kamerafahrten.
 6. Logo und Namensschild einblenden, Bild an die virtuelle Kamera senden.
 
-Kamera/KI und Bildbearbeitung laufen parallel in zwei Threads.
+Kamera, KI und Bildbearbeitung laufen parallel in drei Threads; die KI arbeitet immer mit dem neuesten Kamerabild.
 
 ## Lizenz
 

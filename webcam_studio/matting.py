@@ -11,7 +11,7 @@ import onnxruntime as ort
 
 
 class Matting:
-    def __init__(self, model_path: Path, device_id: int = 0, downsample_ratio: float = 0.25):
+    def __init__(self, model_path: Path, device_id: int = 0, downsample_ratio: float = 0.5):
         if not model_path.exists():
             raise SystemExit(f"Modell nicht gefunden: {model_path}")
         providers = [("DmlExecutionProvider", {"device_id": device_id}), "CPUExecutionProvider"]
@@ -38,10 +38,12 @@ class Matting:
         zero = np.zeros((1, 1, 1, 1), dtype=np.float32)
         self.state = [zero, zero, zero, zero]
 
-    def __call__(self, frame_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """frame_bgr: HxWx3 uint8 camera frame. Returns (foreground RGB HxWx3, alpha HxW), float32 0..1."""
+    def __call__(self, frame_bgr: np.ndarray) -> np.ndarray:
+        """frame_bgr: HxWx3 uint8 image. Returns the person mask (alpha) HxW, float32 0..1."""
         src = self._to_model_input(frame_bgr)
-        fgr, pha, *self.state = self.session.run(None, {
+        # Request only the mask and the recurrent state; skipping the foreground
+        # output saves its copy back from the GPU.
+        pha, *self.state = self.session.run(["pha", "r1o", "r2o", "r3o", "r4o"], {
             "src": src,
             "r1i": self.state[0],
             "r2i": self.state[1],
@@ -49,4 +51,4 @@ class Matting:
             "r4i": self.state[3],
             "downsample_ratio": self.downsample_ratio,
         })
-        return cv2.merge([fgr[0, 0], fgr[0, 1], fgr[0, 2]]), pha[0, 0]
+        return pha[0, 0]

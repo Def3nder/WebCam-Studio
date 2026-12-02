@@ -19,7 +19,8 @@ class Config:
 
     model_path: str = "models/rvm_mobilenetv3_fp32.onnx"
     dml_device_id: int = 0
-    downsample_ratio: float = 0.25
+    matting_height: int = 360        # mask resolution (0 = full camera resolution)
+    downsample_ratio: float = 0.5    # model-internal scale, relative to matting_height
 
     background_mode: str = "blur"  # "none" | "blur" | "image"
     blur_strength: int = 25

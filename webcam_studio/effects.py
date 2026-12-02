@@ -89,7 +89,7 @@ class LightEnhancer:
             self.gamma += (wanted - self.gamma) * 0.05  # slow, flicker-free adaptation
         if abs(self.gamma - 1.0) < 0.01:
             return foreground
-        return cv2.pow(np.maximum(foreground, 0.0, out=foreground), self.gamma)
+        return cv2.pow(foreground, self.gamma)  # new array; the input stays unchanged
 
 
 # --- overlays ---------------------------------------------------------------
