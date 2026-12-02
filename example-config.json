@@ -3,6 +3,7 @@
   "camera_width": 1280,
   "camera_height": 720,
   "fps": 30,
+  "mirror": false,
 
   "output_width": 1280,
   "output_height": 720,

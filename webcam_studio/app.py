@@ -17,7 +17,8 @@ from .matting import Matting
 
 KEYS_HELP = (
     "Tasten im Vorschaufenster: b = weichzeichnen, i = Hintergrundbild, n = Original-Hintergrund, "
-    "z = Auto-Zoom, +/- = Zoom, l = Licht, o = Logo, t = Namensschild, s = Einstellungen speichern, q = beenden"
+    "z = Auto-Zoom, +/- = Zoom, m = spiegeln, l = Licht, o = Logo, t = Namensschild, s = Einstellungen speichern, "
+    "q = beenden"
 )
 
 
@@ -33,7 +34,13 @@ class Pipeline:
 
     def process(self, frame_bgr: np.ndarray) -> np.ndarray:
         """Matting and rendering in one step (used for single images)."""
+        frame_bgr = self.prepare(frame_bgr)
         return self.render(frame_bgr, self.matte(frame_bgr))
+
+    def prepare(self, frame_bgr: np.ndarray) -> np.ndarray:
+        """Mirror the camera image if requested. Only the camera image is flipped: the background
+        picture, logo and name tag are added later and stay as they are."""
+        return cv2.flip(frame_bgr, 1) if self.config.mirror else frame_bgr
 
     def matte(self, frame_bgr: np.ndarray) -> np.ndarray:
         """Person mask at the reduced matting resolution (like VCam, which matts at 180-360 px height)."""
@@ -128,6 +135,11 @@ def handle_key(key: int, pipeline: Pipeline, config_path: Path) -> bool:
         c.logo = not c.logo
     elif key == ord("t"):
         c.nametag = not c.nametag
+    elif key == ord("m"):
+        c.mirror = not c.mirror
+        # The model's memory and the zoom position refer to the unflipped image: start them fresh.
+        pipeline.matting.reset()
+        pipeline.zoom.reset()
     elif key == ord("s"):
         save_config(c, config_path)
         print(f"Einstellungen gespeichert: {config_path}")
@@ -173,6 +185,7 @@ def run(config: Config, config_path: Path) -> None:
                 if got is None:
                     break
                 seq, frame = got
+                frame = pipeline.prepare(frame)
                 result = (frame, pipeline.matte(frame))
                 try:
                     matted.put(result, timeout=1.0)

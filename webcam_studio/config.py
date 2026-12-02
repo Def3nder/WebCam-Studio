@@ -12,6 +12,7 @@ class Config:
     camera_width: int = 1280
     camera_height: int = 720
     fps: int = 30
+    mirror: bool = False      # flip the camera image horizontally (not the background picture or overlays)
 
     output_width: int = 1280
     output_height: int = 720

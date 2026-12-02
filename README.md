@@ -53,6 +53,7 @@ In der Videokonferenz-App als Kamera **„OBS Virtual Camera“** auswählen.
 | `n` | Originalhintergrund |
 | `z` | Auto-Zoom an/aus |
 | `+` / `-` | stärker / schwächer zoomen |
+| `m` | Webcam-Bild spiegeln an/aus (Hintergrundbild, Logo und Namensschild bleiben ungespiegelt) |
 | `l` | Licht verbessern an/aus |
 | `o` | Logo an/aus |
 | `t` | Namensschild an/aus |
@@ -61,6 +62,9 @@ In der Videokonferenz-App als Kamera **„OBS Virtual Camera“** auswählen.
 
 ## Einstellungen (`config.json`)
 
+- `mirror`: Webcam-Bild spiegeln (`true`/`false`). Gespiegelt wird nur das Kamerabild samt echtem Raum;
+  Hintergrundbild, Logo und Namensschild bleiben unverändert. Viele Videokonferenz-Apps spiegeln deine
+  eigene Vorschau ohnehin, die anderen Teilnehmer sehen dich aber ungespiegelt.
 - `background_image`: Pfad zu einem eigenen Hintergrundbild (JPG/PNG). In Pfaden einen normalen Schrägstrich oder
   doppelten Backslash verwenden, z. B. `"C:/Bilder/hintergrund.jpg"` oder `"C:\\Bilder\\hintergrund.jpg"`.
 - `blur_strength`: Stärke der Unschärfe (z. B. 10–50).
