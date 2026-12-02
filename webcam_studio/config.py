@@ -1,4 +1,5 @@
 import json
+import shutil
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
@@ -50,9 +51,23 @@ class Config:
         return path if path.is_absolute() else PROJECT_DIR / path
 
 
+EXAMPLE_CONFIG = PROJECT_DIR / "example-config.json"
+
+
 def load_config(path: Path) -> Config:
+    """Read the settings; on first start, create config.json from example-config.json."""
+    if not path.exists() and EXAMPLE_CONFIG.exists():
+        shutil.copyfile(EXAMPLE_CONFIG, path)
+        print(f"{path.name} wurde aus {EXAMPLE_CONFIG.name} angelegt. Dort trägst du deine Einstellungen ein.")
     known = {f.name for f in fields(Config)}
-    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except json.JSONDecodeError as error:
+        hint = ""
+        if "escape" in error.msg:
+            hint = ("\nTipp: In Pfaden einen doppelten Backslash oder einen normalen Schrägstrich verwenden,"
+                    ' z. B. "C:\\\\Bilder\\\\logo.png" oder "C:/Bilder/logo.png".')
+        raise SystemExit(f"{path.name} ist fehlerhaft (Zeile {error.lineno}, Spalte {error.colno}): {error.msg}{hint}")
     unknown = sorted(set(data) - known)
     if unknown:
         raise SystemExit(f"Unbekannte Einstellung(en) in {path.name}: {', '.join(unknown)}")

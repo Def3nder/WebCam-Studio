@@ -39,6 +39,9 @@ Beim ersten Mal die richtige Kamera finden:
 
 Passt die Nummer, trage sie in `config.json` bei `camera_index` ein (oder drücke im Vorschaufenster `s`).
 
+Beim ersten Start wird `config.json` aus der Vorlage `example-config.json` angelegt. `config.json` enthält
+deine persönlichen Einstellungen (Name, Bilder) und wird nicht ins Git-Repository übernommen.
+
 In der Videokonferenz-App als Kamera **„OBS Virtual Camera“** auswählen.
 
 ## Tasten im Vorschaufenster
@@ -58,7 +61,8 @@ In der Videokonferenz-App als Kamera **„OBS Virtual Camera“** auswählen.
 
 ## Einstellungen (`config.json`)
 
-- `background_image`: Pfad zu einem eigenen Hintergrundbild (JPG/PNG).
+- `background_image`: Pfad zu einem eigenen Hintergrundbild (JPG/PNG). In Pfaden einen normalen Schrägstrich oder
+  doppelten Backslash verwenden, z. B. `"C:/Bilder/hintergrund.jpg"` oder `"C:\\Bilder\\hintergrund.jpg"`.
 - `blur_strength`: Stärke der Unschärfe (z. B. 10–50).
 - `autozoom_zoom` (0–100): wie eng auf den Kopf gezoomt wird. `autozoom_speed` (0–100): wie schnell nachgeführt wird.
 - `light_target` (0–1): gewünschte Helligkeit, `light_strength` (0–1): wie stark aufgehellt wird.

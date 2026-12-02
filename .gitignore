@@ -5,3 +5,6 @@ __pycache__/
 
 # Downloaded AI model (see models/README.md)
 models/*.onnx
+
+# Personal settings (created from example-config.json on first start)
+config.json
