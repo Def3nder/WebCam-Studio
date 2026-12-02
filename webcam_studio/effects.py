@@ -119,11 +119,11 @@ def blend_rgba(dst: np.ndarray, rgba: np.ndarray, x: int, y: int, opacity: float
     region += a * (patch[..., :3] - region)
 
 
-def place(position: str, w: int, h: int, W: int, H: int, margin: int) -> tuple[int, int]:
-    vertical, horizontal = position.split("-")
-    x = margin if horizontal == "left" else W - w - margin
-    y = margin if vertical == "top" else H - h - margin
-    return x, y
+def place(cx: float, cy: float, w: int, h: int, W: int, H: int) -> tuple[int, int]:
+    """Top-left corner for an item of size w x h centred at (cx, cy) (fractions of W x H), kept inside the frame."""
+    x = int(round(cx * W - w / 2))
+    y = int(round(cy * H - h / 2))
+    return min(max(x, 0), max(W - w, 0)), min(max(y, 0), max(H - h, 0))
 
 
 class Logo:

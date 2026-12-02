@@ -27,70 +27,55 @@ Dann das KI-Modell herunterladen, wie in [models/README.md](models/README.md) be
 .venv\Scripts\python.exe -m webcam_studio
 ```
 
-Beim ersten Mal die richtige Kamera finden:
-
-```powershell
-.venv\Scripts\python.exe -m webcam_studio --list-cameras
-```
-
-```powershell
-.venv\Scripts\python.exe -m webcam_studio --camera 1
-```
-
-Passt die Nummer, trage sie in `config.json` bei `camera_index` ein (oder drücke im Vorschaufenster `s`).
+Es öffnet sich das Einstellungsfenster mit einer Live-Vorschau. In der Videokonferenz-App wählst du als Kamera
+**„OBS Virtual Camera“**. Alle Änderungen gelten sofort und werden automatisch gespeichert.
 
 Beim ersten Start wird `config.json` aus der Vorlage `example-config.json` angelegt. `config.json` enthält
 deine persönlichen Einstellungen (Name, Bilder) und wird nicht ins Git-Repository übernommen.
 
-In der Videokonferenz-App als Kamera **„OBS Virtual Camera“** auswählen.
+## Das Einstellungsfenster
 
-## Tasten im Vorschaufenster
-
-| Taste | Wirkung |
+| Reiter | Einstellungen |
 |---|---|
-| `b` | aktiven Hintergrund weichzeichnen an/aus (echter Raum oder Hintergrundbild) |
-| `i` | Hintergrundbild (`background_image`) verwenden |
-| `n` | echten Hintergrund (deinen Raum) verwenden |
-| `z` | Auto-Zoom an/aus |
-| `+` / `-` | stärker / schwächer zoomen |
-| `m` | Webcam-Bild spiegeln an/aus (Hintergrundbild, Logo und Namensschild bleiben ungespiegelt) |
-| `l` | Licht verbessern an/aus |
-| `o` | Logo an/aus |
-| `t` | Namensschild an/aus |
-| `s` | aktuelle Einstellungen in `config.json` speichern |
-| `q` | beenden |
+| **Kamera** | Webcam auswählen (Wechsel im laufenden Betrieb), Bild spiegeln, Grafikkarte für die KI |
+| **Hintergrund** | echter Raum oder Hintergrundbild, Weichzeichnen und Stärke, Bild beim Zoomen mitbewegen, Bildersammlung: hinzufügen, auswählen, entfernen |
+| **Zoom & Licht** | Auto-Zoom auf den Kopf, Zoomstärke, Nachführtempo, Licht verbessern, Zielhelligkeit, Stärke |
+| **Logo** | anzeigen, Größe, Deckkraft, Logosammlung: hinzufügen, auswählen, entfernen |
+| **Namensschild** | anzeigen, Liste der Namensschilder: neu, bearbeiten, auswählen, löschen |
 
-## Einstellungen (`config.json`)
+**Logo und Namensschild platzieren:** in der Vorschau mit der Maus anfassen und verschieben.
 
-- `mirror`: Webcam-Bild spiegeln (`true`/`false`). Gespiegelt wird nur das Kamerabild samt echtem Raum;
-  Hintergrundbild, Logo und Namensschild bleiben unverändert. Viele Videokonferenz-Apps spiegeln deine
-  eigene Vorschau ohnehin, die anderen Teilnehmer sehen dich aber ungespiegelt.
-- `background_mode`: `"camera"` (dein echter Raum) oder `"image"` (dein Hintergrundbild).
-- `background_blur`: `true`/`false` – zeichnet den gerade aktiven Hintergrund weich, egal ob Raum oder Bild.
-  Ältere Einstellungen (`"blur"`, `"none"`) werden automatisch übernommen.
-- `background_image`: Pfad zu einem eigenen Hintergrundbild (JPG/PNG). In Pfaden einen normalen Schrägstrich oder
-  doppelten Backslash verwenden, z. B. `"C:/Bilder/hintergrund.jpg"` oder `"C:\\Bilder\\hintergrund.jpg"`.
-- `blur_strength`: Stärke der Unschärfe (z. B. 10–50).
-- `autozoom_zoom` (0–100): wie eng auf den Kopf gezoomt wird. `autozoom_speed` (0–100): wie schnell nachgeführt wird.
-- `autozoom_background_image`: `false` (Standard) zoomt nur dich, das Hintergrundbild bleibt fest und vollständig
-  sichtbar. `true` zoomt das Hintergrundbild mit, wie eine echte Kamera. Der echte Raum (`n`) wird immer
-  mitgezoomt.
-- `light_target` (0–1): gewünschte Helligkeit, `light_strength` (0–1): wie stark aufgehellt wird.
-- `logo_image`: PNG mit transparentem Hintergrund; `logo_position`: `top-left`, `top-right`, `bottom-left`, `bottom-right`.
-- `nametag_name`, `nametag_title`, `nametag_position`: Namensschild.
-- `dml_device_id`: Grafikkarte für die KI (`0`, `1`, …). Welche Nummer welche Karte ist und wie schnell sie ist,
-  zeigt `--benchmark`.
+Gespiegelt wird nur das Kamerabild; Hintergrundbild, Logo und Namensschild bleiben lesbar. Viele
+Videokonferenz-Apps spiegeln deine eigene Vorschau ohnehin, die anderen Teilnehmer sehen dich ungespiegelt.
+
+## Weitere Befehle
+
+| Befehl | Wirkung |
+|---|---|
+| `.venv\Scripts\python.exe -m webcam_studio --headless` | ohne Fenster, nur virtuelle Kamera (beenden mit Strg+C) |
+| `.venv\Scripts\python.exe -m webcam_studio --list-cameras` | Kameras mit Nummer anzeigen |
+| `.venv\Scripts\python.exe -m webcam_studio --benchmark` | KI-Geschwindigkeit je Grafikkarte messen |
+
+## Einstellungen in `config.json`
+
+Normalerweise änderst du alles im Fenster. Diese Werte gibt es nur in der Datei:
+
+- `camera_width`, `camera_height`, `fps`: angeforderte Kameraauflösung und Bildrate.
+- `output_width`, `output_height`: Größe des Bildes für die virtuelle Kamera.
+- `virtual_camera`: `false` schaltet die Ausgabe an die virtuelle Kamera ab.
 - `matting_height`: Auflösung, in der die KI die Person erkennt (Standard 360; `0` = volle Kameraauflösung).
   Die Person selbst bleibt immer in voller Auflösung scharf.
-- `preview`: `false` schaltet das Vorschaufenster ab.
+
+Pfade in der Datei mit normalem Schrägstrich oder doppeltem Backslash schreiben, z. B. `"C:/Bilder/hintergrund.jpg"`.
+Einstellungen älterer Versionen werden beim Laden automatisch übernommen.
 
 ## Geschwindigkeit
 
-Gemessen mit einer echten Webcam (1280×720, 30 Bilder/s), Vorschau und virtueller Kamera:
+Gemessen mit einer echten Webcam (1280×720, 30 Bilder/s) und virtueller Kamera:
 
 | Grafikkarte | Bilder pro Sekunde |
 |---|---|
-| NVIDIA-Grafikkarte (Turing-Generation) | ca. 22–25 |
+| NVIDIA-Grafikkarte (Turing-Generation) | ca. 22–29 |
 
 Die Statuszeile zeigt getrennt, wie viele Bilder die Kamera liefert und wie viele ausgegeben werden.
 Liefert die Kamera deutlich weniger als 30, hilft meist mehr Licht (Webcams belichten im Dunkeln länger)
@@ -100,7 +85,7 @@ Kamerazugriff über Media Foundation: Mehrere Programme können sich die Kamera 
 
 ## Wie es funktioniert
 
-1. Kamerabild holen (`app.py`).
+1. Kamerabild holen (`cameras.py`).
 2. **Freistellen** mit dem KI-Modell *Robust Video Matting* (`matting.py`), über DirectML auf der Grafikkarte,
    in reduzierter Auflösung (`matting_height`). Die Maske wird auf volle Größe gestreckt.
    Das Modell merkt sich Informationen aus den vorherigen Bildern, dadurch flackern die Kanten kaum.
@@ -108,9 +93,10 @@ Kamerazugriff über Media Foundation: Mehrere Programme können sich die Kamera 
 4. **Hintergrund**: weichzeichnen, ohne dass die Person in die Unschärfe „ausläuft“, oder durch ein Bild ersetzen.
 5. **Auto-Zoom** (`framing.py`): Umriss der größten Person aus der Maske, Ausschnitt mit Kopffreiraum,
    Totzone gegen Wackeln und gleitender Durchschnitt für weiche Kamerafahrten.
-6. Logo und Namensschild einblenden, Bild an die virtuelle Kamera senden.
+6. Logo und Namensschild einblenden, Bild an die virtuelle Kamera senden (`engine.py`).
 
-Kamera, KI und Bildbearbeitung laufen parallel in drei Threads; die KI arbeitet immer mit dem neuesten Kamerabild.
+Kamera, KI und Bildbearbeitung laufen parallel in drei Threads (`engine.py`); die KI arbeitet immer mit dem
+neuesten Kamerabild. Das Fenster (`gui.py`) liest nur das fertige Bild und ändert die Einstellungen.
 
 ## Lizenz
 
