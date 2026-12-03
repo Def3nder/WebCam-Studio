@@ -1,4 +1,5 @@
 import json
+import re
 import shutil
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
@@ -75,13 +76,9 @@ def load_config(path: Path) -> Config:
         shutil.copyfile(EXAMPLE_CONFIG, path)
         print(f"{path.name} wurde aus {EXAMPLE_CONFIG.name} angelegt. Dort trägst du deine Einstellungen ein.")
     try:
-        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        data = json.loads(_allow_windows_paths(path.read_text(encoding="utf-8"))) if path.exists() else {}
     except json.JSONDecodeError as error:
-        hint = ""
-        if "escape" in error.msg:
-            hint = ("\nTipp: In Pfaden einen doppelten Backslash oder einen normalen Schrägstrich verwenden,"
-                    ' z. B. "C:\\\\Bilder\\\\logo.png" oder "C:/Bilder/logo.png".')
-        raise SystemExit(f"{path.name} ist fehlerhaft (Zeile {error.lineno}, Spalte {error.colno}): {error.msg}{hint}")
+        raise SystemExit(f"{path.name} ist fehlerhaft (Zeile {error.lineno}, Spalte {error.colno}): {error.msg}")
     _upgrade(data)
     unknown = sorted(set(data) - {f.name for f in fields(Config)})
     if unknown:
@@ -91,6 +88,28 @@ def load_config(path: Path) -> Config:
     config = Config(**data)
     _fill_libraries(config)
     return config
+
+
+def _allow_windows_paths(text: str) -> str:
+    r"""Let config.json contain Windows paths with single backslashes, e.g. "C:\Bilder\logo.png".
+
+    Strict JSON treats a backslash as the start of an escape, so "C:\Users" would be an error and
+    "C:\temp" would silently contain a tab. Decided per text value: if it contains a single
+    backslash, it is written Windows-style and every backslash in it is literal (so a network
+    path "\\server\share" keeps both leading backslashes). A value with only doubled backslashes
+    is standard JSON, as the program itself writes it, and reads as before. Escaped quotes (\")
+    keep their meaning in both cases.
+    """
+
+    def literal_backslashes(match: re.Match) -> str:
+        value = match.group(1)
+        single = any(len(run.group()) % 2 and not value.startswith('"', run.end())
+                     for run in re.finditer(r"\\+", value))
+        if single:
+            value = re.sub(r'\\(?!")', r"\\\\", value)
+        return f'"{value}"'
+
+    return re.sub(r'"((?:[^"\\]|\\.)*)"', literal_backslashes, text)
 
 
 def _upgrade(data: dict) -> None:

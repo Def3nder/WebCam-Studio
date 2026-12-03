@@ -66,7 +66,9 @@ Normalerweise änderst du alles im Fenster. Diese Werte gibt es nur in der Datei
 - `matting_height`: Auflösung, in der die KI die Person erkennt (Standard 360; `0` = volle Kameraauflösung).
   Die Person selbst bleibt immer in voller Auflösung scharf.
 
-Pfade in der Datei mit normalem Schrägstrich oder doppeltem Backslash schreiben, z. B. `"C:/Bilder/hintergrund.jpg"`.
+Pfade kannst du ganz normal im Windows-Format eintragen, z. B. `"C:\Bilder\hintergrund.jpg"` oder
+`"\\server\freigabe\logo.png"`. Schrägstriche (`"C:/Bilder/hintergrund.jpg"`) und doppelte Backslashes
+(`"C:\\Bilder\\hintergrund.jpg"`) funktionieren ebenfalls.
 Einstellungen älterer Versionen werden beim Laden automatisch übernommen.
 
 ## Geschwindigkeit
