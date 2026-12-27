@@ -88,20 +88,25 @@ class LightEnhancer:
     def __init__(self):
         self.gamma = 1.0
 
-    def __call__(self, foreground: np.ndarray, alpha: np.ndarray, target: float, strength: float) -> np.ndarray:
-        small_fg = foreground[::8, ::8]
-        small_a = alpha[::8, ::8]
-        person = small_a > 0.5
+    def update(self, frame_bgr: np.ndarray, alpha: np.ndarray, target: float, strength: float) -> None:
+        """Meter the whole person even when only a crop will be rendered."""
+        person = alpha[::8, ::8] > 0.5
         if person.sum() > 50:
+            small_fg = to_rgb_float(frame_bgr[::8, ::8])
             luma = small_fg[..., 0] * 0.299 + small_fg[..., 1] * 0.587 + small_fg[..., 2] * 0.114
             mean = float(np.clip(luma[person].mean(), 0.02, 0.98))
             wanted = np.log(np.clip(target, 0.05, 0.95)) / np.log(mean)
             wanted = float(np.clip(wanted, 0.45, 1.0))  # only brighten, never darken
             wanted = 1.0 + (wanted - 1.0) * float(np.clip(strength, 0.0, 1.0))
             self.gamma += (wanted - self.gamma) * 0.05  # slow, flicker-free adaptation
+
+    def apply(self, frame_bgr: np.ndarray) -> np.ndarray:
         if abs(self.gamma - 1.0) < 0.01:
-            return foreground
-        return cv2.pow(foreground, self.gamma)  # new array; the input stays unchanged
+            return to_rgb_float(frame_bgr)
+        # The camera has only 256 possible channel values. Apply gamma once per value.
+        levels = np.arange(256, dtype=np.float32) * np.float32(1.0 / 255.0)
+        table = cv2.pow(levels, self.gamma)
+        return cv2.LUT(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB), table)
 
 
 # --- overlays ---------------------------------------------------------------

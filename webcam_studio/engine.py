@@ -66,8 +66,8 @@ class Pipeline:
         if alpha.shape != (H, W):
             alpha = cv2.resize(alpha, (W, H), interpolation=cv2.INTER_LINEAR)
 
-        original = to_rgb_float(frame_bgr)
-        foreground = self.light(original, alpha, c.light_target, c.light_strength) if c.light else original
+        if c.light:
+            self.light.update(frame_bgr, alpha, c.light_target, c.light_strength)
 
         out_w, out_h = c.output_width, c.output_height
         view = None  # camera -> output transform of the auto-zoom
@@ -83,17 +83,30 @@ class Pipeline:
             size = (out_w, out_h) if not c.autozoom_background_image else (W, H)
             picture = self.background_image.get(c.resolve(c.background_image), *size, blur=blur)
 
-        if picture is not None and not c.autozoom_background_image:
+        static_picture = picture is not None and not c.autozoom_background_image
+        if view is not None and (picture is not None or not blur):
+            # Keep a pixel of padding for bilinear sampling. Camera blur needs the full scene.
+            left, top = max(0, int(x) - 1), max(0, int(y) - 1)
+            right, bottom = int(np.ceil(x + w)) + 1, int(np.ceil(y + h)) + 1
+            crop = np.s_[top:bottom, left:right]
+            frame_bgr = frame_bgr[crop]
+            alpha = alpha[crop]
+            if picture is not None and not static_picture:
+                picture = picture[crop]
+            # Translate the crop origin without rounding the sub-pixel zoom position.
+            view[:, 2] += view[:, :2] @ np.array([left, top], dtype=np.float32)
+
+        foreground = self.light.apply(frame_bgr) if c.light else to_rgb_float(frame_bgr)
+        if static_picture:
             # Zoom only the person: transform person and mask, then lay them over the unzoomed picture.
             image = composite(self._to_output(foreground, view), picture, self._to_output(alpha, view))
         else:
-            if picture is not None:
-                background = picture
-            elif blur:  # camera room (also the fallback when the picture cannot be read)
+            background = picture
+            if background is None and blur:
                 background = blurred_background(frame_bgr, alpha, blur)
-            else:
-                background = original
-            image = composite(foreground, background, alpha) if background is not original or c.light else original
+            if background is None and c.light:
+                background = to_rgb_float(frame_bgr)
+            image = composite(foreground, background, alpha) if background is not None else foreground
             image = self._to_output(image, view)
 
         image = np.ascontiguousarray(image)
