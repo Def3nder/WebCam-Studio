@@ -6,7 +6,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .cameras import list_camera_names
+from .cameras import list_camera_names, open_camera
 from .config import PROJECT_DIR, Config, load_config
 from .engine import Pipeline, Studio
 from .matting import Matting
@@ -34,8 +34,43 @@ def run_headless(config: Config) -> None:
         studio.stop()
 
 
-def list_cameras() -> None:
-    names = list_camera_names()
+def check_camera(config: Config) -> None:
+    """Measure camera throughput without matting, rendering or virtual output."""
+    width, height, fps = config.camera_width, config.camera_height, config.fps
+    print(f"Kamera {config.camera_index} angefordert: {width} × {height} bei {fps} Bildern/s")
+    try:
+        cap = open_camera(config.camera_index, width, height, fps, config.camera_backend)
+    except (RuntimeError, cv2.error) as error:
+        raise SystemExit(str(error)) from error
+    try:
+        fourcc = int(cap.get(cv2.CAP_PROP_FOURCC))
+        code = fourcc.to_bytes(4, "little") if 0 < fourcc <= 0xffffffff else b""
+        fmt = f" ({code.decode('ascii')})" if code.isalpha() else ""
+        print(f"{cap.getBackendName()} meldet: {cap.get(cv2.CAP_PROP_FRAME_WIDTH):.0f} × "
+              f"{cap.get(cv2.CAP_PROP_FRAME_HEIGHT):.0f} bei {cap.get(cv2.CAP_PROP_FPS):.2f} Bildern/s{fmt}")
+        # Allow the camera to settle before measuring five seconds of deliveries.
+        started = time.perf_counter() + 1.0
+        frames = 0
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                raise SystemExit("Die Kamera liefert keine Bilder. Andere Kamera-Apps schließen und erneut testen.")
+            now = time.perf_counter()
+            if now < started:
+                continue
+            if frames == 0:
+                started = now
+            frames += 1
+            if now - started >= 5.0:
+                rate = (frames - 1) / (now - started)
+                print(f"Gemessen: {frame.shape[1]} × {frame.shape[0]} bei {rate:.1f} Bildern/s")
+                return
+    finally:
+        cap.release()
+
+
+def list_cameras(backend: str = "msmf") -> None:
+    names = list_camera_names(backend)
     if not names:
         print("Keine Kameras gefunden (oder Windows lieferte keine Namen).")
         return
@@ -79,16 +114,24 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Webcam Studio – private virtuelle Webcam")
     parser.add_argument("--config", type=Path, default=PROJECT_DIR / "config.json")
     parser.add_argument("--camera", type=int, help="Kameranummer für diesen Start (statt camera_index)")
+    parser.add_argument("--camera-backend", choices=["msmf", "dshow"], help="Media Foundation oder DirectShow mit MJPEG")
     parser.add_argument("--headless", action="store_true", help="ohne Fenster starten, nur virtuelle Kamera")
     parser.add_argument("--list-cameras", action="store_true", help="Kameranummern anzeigen")
+    parser.add_argument("--check-camera", action="store_true", help="Auflösung und Bildrate der Kamera messen")
     parser.add_argument("--benchmark", action="store_true", help="KI-Geschwindigkeit pro Grafikkarte messen")
     parser.add_argument("--image", nargs=2, type=Path, metavar=("EIN", "AUS"), help="Ein Foto verarbeiten (Test)")
     args = parser.parse_args()
     config = load_config(args.config)
+    if args.camera_backend and args.camera_backend != config.camera_backend:
+        if args.camera is None and not args.list_cameras:
+            parser.error("Bitte mit --list-cameras die neue Kameranummer prüfen und mit --camera angeben.")
+        config.camera_backend = args.camera_backend
     if args.camera is not None:
         config.camera_index = args.camera
     if args.list_cameras:
-        list_cameras()
+        list_cameras(config.camera_backend)
+    elif args.check_camera:
+        check_camera(config)
     elif args.benchmark:
         benchmark(config)
     elif args.image:

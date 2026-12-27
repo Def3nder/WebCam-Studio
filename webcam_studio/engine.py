@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from .cameras import FrameGrabber, open_camera
+from .cameras import FrameGrabber
 from .config import Config
 from .effects import ImageBackground, LightEnhancer, Logo, NameTag, blend_rgba, blurred_background, composite, place, \
     to_rgb_float
@@ -69,7 +69,8 @@ class Pipeline:
         if c.light:
             self.light.update(frame_bgr, alpha, c.light_target, c.light_strength)
 
-        out_w, out_h = c.output_width, c.output_height
+        out_size = (c.output_width, c.output_height)
+        out_w, out_h = out_size
         view = None  # camera -> output transform of the auto-zoom
         if c.autozoom:
             x, y, w, h = self.zoom.update(small_alpha, W, H, out_w / out_h, c.autozoom_zoom, c.autozoom_speed)
@@ -99,7 +100,8 @@ class Pipeline:
         foreground = self.light.apply(frame_bgr) if c.light else to_rgb_float(frame_bgr)
         if static_picture:
             # Zoom only the person: transform person and mask, then lay them over the unzoomed picture.
-            image = composite(self._to_output(foreground, view), picture, self._to_output(alpha, view))
+            image = composite(self._to_output(foreground, view, out_size), picture,
+                              self._to_output(alpha, view, out_size))
         else:
             background = picture
             if background is None and blur:
@@ -107,7 +109,7 @@ class Pipeline:
             if background is None and c.light:
                 background = to_rgb_float(frame_bgr)
             image = composite(foreground, background, alpha) if background is not None else foreground
-            image = self._to_output(image, view)
+            image = self._to_output(image, view, out_size)
 
         image = np.ascontiguousarray(image)
         boxes: dict[str, tuple[int, int, int, int]] = {}
@@ -126,9 +128,9 @@ class Pipeline:
 
         return cv2.convertScaleAbs(image, alpha=255.0)  # saturating float -> uint8
 
-    def _to_output(self, image: np.ndarray, view: np.ndarray | None) -> np.ndarray:
+    @staticmethod
+    def _to_output(image: np.ndarray, view: np.ndarray | None, out_size: tuple[int, int]) -> np.ndarray:
         """Map a camera-sized image to the output: crop and scale for auto-zoom, else plain resize."""
-        out_size = (self.config.output_width, self.config.output_height)
         if view is not None:
             # Sub-pixel crop and scale in one step for smooth motion.
             return cv2.warpAffine(image, view, out_size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
@@ -142,6 +144,7 @@ class Status:
     output_fps: float = 0.0
     camera_fps: float = 0.0
     camera_ok: bool = False
+    camera_size: str = ""
     message: str = ""
 
 
@@ -161,8 +164,8 @@ class Studio:
         self.latest_output: np.ndarray | None = None
         self.virtual_cam = None
         self.virtual_cam_error = ""
+        self._virtual_format: tuple[int, int, float] | None = None
         self._camera_lock = threading.Lock()
-        self._cap = None
         self._grabber: FrameGrabber | None = None
         self._matted: queue.Queue = queue.Queue(maxsize=1)
         self._stop = threading.Event()
@@ -173,53 +176,60 @@ class Studio:
         return self.pipeline.matting.provider == "DmlExecutionProvider"
 
     def start(self) -> None:
-        self._open_camera(self.config.camera_index)
-        if self.config.virtual_camera:
-            import pyvirtualcam
-            try:
-                self.virtual_cam = pyvirtualcam.Camera(self.config.output_width, self.config.output_height,
-                                                       self.config.fps, fmt=pyvirtualcam.PixelFormat.RGB, backend="obs")
-            except RuntimeError as error:
-                self.virtual_cam_error = str(error)
+        self.reopen_camera()
+        self._configure_output(self.config.output_width, self.config.output_height, self.config.fps)
         for target, name in ((self._matte_loop, "matting"), (self._render_loop, "render")):
             thread = threading.Thread(target=target, name=name, daemon=True)
             thread.start()
             self._threads.append(thread)
 
+    def _configure_output(self, width: int, height: int, fps: float) -> None:
+        """Only the render thread changes the virtual camera once streaming starts."""
+        if not self.config.virtual_camera or self._virtual_format == (width, height, fps):
+            return
+        import pyvirtualcam
+        if self.virtual_cam is not None:
+            self.virtual_cam.close()
+            self.virtual_cam = None
+        self._virtual_format = (width, height, fps)
+        self.virtual_cam_error = ""
+        try:
+            self.virtual_cam = pyvirtualcam.Camera(width, height, fps, fmt=pyvirtualcam.PixelFormat.RGB, backend="obs")
+        except (RuntimeError, ValueError) as error:
+            self.virtual_cam_error = str(error)
+
     def set_camera(self, index: int) -> None:
         """Switch to another camera while running."""
         self.config.camera_index = index
-        self._open_camera(index)
-        self.pipeline.reset_motion()
+        self.reopen_camera()
 
     def stop(self) -> None:
         self._stop.set()
         for thread in self._threads:
             thread.join(timeout=2.0)
-        self._close_camera()
+        with self._camera_lock:
+            self._close_camera()
         if self.virtual_cam is not None:
             self.virtual_cam.close()
             self.virtual_cam = None
 
     # --- camera -------------------------------------------------------------
 
-    def _open_camera(self, index: int) -> None:
+    def reopen_camera(self) -> None:
+        """Apply the latest camera choice and resolution, including rapid GUI changes."""
         with self._camera_lock:
+            if self._stop.is_set():
+                return
             self._close_camera()
             self.status.camera_ok = False
-            try:
-                cap = open_camera(index, self.config.camera_width, self.config.camera_height, self.config.fps)
-            except SystemExit as error:
-                self.status.message = str(error)
-                return
-            self._cap, self._grabber = cap, FrameGrabber(cap)
+            self._grabber = FrameGrabber(self.config.camera_index, self.config.camera_width, self.config.camera_height,
+                                         self.config.fps, self.config.camera_backend)
             self.status.message = ""
 
     def _close_camera(self) -> None:
         if self._grabber is not None:
-            if self._grabber.stop():  # releasing while a camera read hangs would block
-                self._cap.release()
-        self._cap, self._grabber = None, None
+            self._grabber.stop()
+            self._grabber = None
 
     # --- worker threads -----------------------------------------------------
 
@@ -232,18 +242,22 @@ class Studio:
                 continue
             if current is not grabber:  # camera was switched
                 grabber, seq = current, 0
+                self.pipeline.matting.reset()
             got = grabber.next_frame(seq, timeout=1.0)
+            if grabber is not self._grabber or self._stop.is_set():
+                continue
             if got is None:
-                if grabber is self._grabber and not self._stop.is_set():
-                    self.status.camera_ok = False
-                    self.status.message = ("Die Kamera liefert keine Bilder. Benutzt ein anderes Programm sie,"
-                                           " oder ist es die falsche Kamera?")
+                self.status.camera_ok = False
+                self.status.camera_fps = self.status.output_fps = 0.0
+                self.status.message = grabber.message or "Die Kamera liefert keine Bilder."
                 continue
             seq, frame = got
+            if not self.status.camera_ok:
+                self.status.camera_size = f"{frame.shape[1]} × {frame.shape[0]}"
             self.status.camera_ok, self.status.message = True, ""
             try:
                 frame = self.pipeline.prepare(frame)
-                result = (frame, self.pipeline.matte(frame))
+                result = (grabber, frame, self.pipeline.matte(frame))
             except Exception as error:  # noqa: BLE001 - keep running; show the problem in the window
                 self.status.message = f"Fehler bei der KI: {error}"
                 time.sleep(0.5)
@@ -255,17 +269,27 @@ class Studio:
 
     def _render_loop(self) -> None:
         frames, started, camera_mark = 0, time.perf_counter(), 0
+        last_camera = None
+        last_size = None
         while not self._stop.is_set():
             try:
-                frame, alpha = self._matted.get(timeout=0.5)
+                source, frame, alpha = self._matted.get(timeout=0.5)
             except queue.Empty:
                 continue
+            if source is not self._grabber:
+                continue
+            size = (self.config.output_width, self.config.output_height)
+            if source is not last_camera or size != last_size:
+                self.pipeline.zoom.reset()
+                last_camera, last_size = source, size
+                frames, started, camera_mark = 0, time.perf_counter(), 0
             try:
                 out = self.pipeline.render(frame, alpha)
             except Exception as error:  # noqa: BLE001 - keep running; show the problem in the window
                 self.status.message = f"Fehler beim Zusammensetzen: {error}"
                 continue
             self.latest_output = out
+            self._configure_output(out.shape[1], out.shape[0], self.config.fps)
             if self.virtual_cam is not None:
                 self.virtual_cam.send(out)
             frames += 1

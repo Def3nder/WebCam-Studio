@@ -9,7 +9,7 @@ from tkinter import filedialog, ttk
 import cv2
 from PIL import Image, ImageOps, ImageTk
 
-from .cameras import list_camera_names
+from .cameras import list_camera_modes
 from .config import Config, save_config
 from .engine import Studio
 
@@ -186,12 +186,27 @@ class StudioWindow:
     def _camera_tab(self, tabs) -> ttk.Frame:
         tab = ttk.Frame(tabs, padding=10)
         ttk.Label(tab, text="Eingabequelle (Webcam)").pack(anchor="w")
-        self.camera_names = list_camera_names()
-        values = self.camera_names or [f"Kamera {self.config.camera_index}"]
+        self._cameras = list_camera_modes(self.config.camera_backend)
+        values = [name for name, _ in self._cameras] or [f"Kamera {self.config.camera_index}"]
         camera = ttk.Combobox(tab, values=values, state="readonly", width=40)
         camera.current(min(self.config.camera_index, len(values) - 1))
         camera.bind("<<ComboboxSelected>>", lambda e: self._select_camera(camera.current()))
         camera.pack(anchor="w", pady=(2, 10))
+
+        sizes = {(960, 540), (1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160)}
+        inputs = sizes | {(640, 480), (800, 600), (1280, 960)}
+        self._resolution_menu(tab, "Kameraauflösung (angefordert)", inputs, "camera")
+        self.capture_label = ttk.Label(tab, text="", foreground="#666")
+        self.capture_label.pack(anchor="w", pady=(0, 8))
+
+        self.fps_label = ttk.Label(tab)
+        self.fps_label.pack(anchor="w")
+        self.fps_menu = ttk.Combobox(tab, state="readonly", width=20)
+        self.fps_menu.bind("<<ComboboxSelected>>", self._select_fps)
+        self.fps_menu.pack(anchor="w", pady=(2, 8))
+        if self._update_fps():
+            self.schedule_save()
+        self._resolution_menu(tab, "Ausgabeauflösung", sizes | {(640, 360)}, "output")
 
         self._check(tab, "Bild spiegeln", "mirror", then=self._reset_motion).pack(anchor="w", pady=2)
 
@@ -207,6 +222,28 @@ class StudioWindow:
         self.vcam_label = ttk.Label(tab, text="", wraplength=330, justify="left")
         self.vcam_label.pack(anchor="w", pady=(16, 0))
         return tab
+
+    def _resolution_menu(self, tab, label: str, sizes: set[tuple[int, int]], target: str) -> None:
+        width, height = f"{target}_width", f"{target}_height"
+        selected = getattr(self.config, width), getattr(self.config, height)
+        choices = sorted(sizes | {selected})
+
+        def select(_event):
+            size = choices[menu.current()]
+            if size == (getattr(self.config, width), getattr(self.config, height)):
+                return
+            setattr(self.config, width, size[0])
+            setattr(self.config, height, size[1])
+            if target == "camera":
+                self._apply_camera_mode()
+            else:
+                self.schedule_save()
+
+        ttk.Label(tab, text=label).pack(anchor="w")
+        menu = ttk.Combobox(tab, values=[f"{w} × {h}" for w, h in choices], state="readonly", width=20)
+        menu.current(choices.index(selected))
+        menu.bind("<<ComboboxSelected>>", select)
+        menu.pack(anchor="w", pady=(2, 6))
 
     def _background_tab(self, tabs) -> ttk.Frame:
         tab = ttk.Frame(tabs, padding=10)
@@ -290,17 +327,59 @@ class StudioWindow:
     def _start_studio(self) -> None:
         try:
             studio = Studio(self.config)
+            requested = self._camera_settings()
             studio.start()
         except Exception as error:  # noqa: BLE001 - shown in the window by _update_status (Tk is not thread-safe)
             self._start_error = f"Start fehlgeschlagen:\n{error}"
             return
         self.studio = studio
+        if requested != self._camera_settings():
+            studio.reopen_camera()
+
+    def _camera_settings(self) -> tuple[int, int, int, float]:
+        c = self.config
+        return c.camera_index, c.camera_width, c.camera_height, c.fps
 
     def _select_camera(self, index: int) -> None:
         self.config.camera_index = index
+        self._apply_camera_mode()
+
+    def _apply_camera_mode(self) -> None:
+        self._update_fps()
         self.schedule_save()
+        self._reopen_camera()
+
+    def _update_fps(self) -> bool:
+        """Refresh the menu before opening the camera. Return whether the requested rate changed."""
+        c = self.config
+        modes = self._cameras[c.camera_index][1] if 0 <= c.camera_index < len(self._cameras) else {}
+        self.fps_label.configure(text="Bildrate für Kamera und Ausgabe (FPS)" if modes else "Bildrate (FPS, ungeprüft)")
+        rates = modes.get((c.camera_width, c.camera_height))
+        if not rates and modes:
+            self.fps_menu.configure(values=(), state="disabled")
+            self.fps_menu.set("Keine FPS gemeldet")
+            return False
+        if not rates:
+            # Some virtual cameras and older drivers expose no profiles at all.
+            rates = sorted({15, 24, 25, 30, 50, 60, 90, 120, c.fps})
+        changed = c.fps not in rates
+        if changed:
+            c.fps = max((rate for rate in rates if rate <= c.fps), default=rates[0])
+        self._rates = rates
+        self.fps_menu.configure(values=[f"{rate:g}" for rate in rates], state="readonly")
+        self.fps_menu.current(rates.index(c.fps))
+        return changed
+
+    def _select_fps(self, _event) -> None:
+        fps = self._rates[self.fps_menu.current()]
+        if fps != self.config.fps:
+            self.config.fps = fps
+            self.schedule_save()
+            self._reopen_camera()
+
+    def _reopen_camera(self) -> None:
         if self.studio is not None:
-            threading.Thread(target=self.studio.set_camera, args=(index,), daemon=True).start()
+            threading.Thread(target=self.studio.reopen_camera, daemon=True).start()
 
     def _select_device(self, device: int) -> None:
         self.config.dml_device_id = device
@@ -495,6 +574,7 @@ class StudioWindow:
             self.canvas.itemconfigure(self._text_id, text=self._start_error)
         if studio is not None:
             s = studio.status
+            self.capture_label.configure(text=f"Empfangen: {s.camera_size}" if s.camera_ok else "Warte auf Kamerabild …")
             text = (f"Ausgabe {s.output_fps:4.1f} Bilder/s   ·   Kamera {s.camera_fps:4.1f} Bilder/s   ·   "
                     f"KI auf {'Grafikkarte' if studio.ai_on_gpu else 'CPU (langsamer)'}")
             if s.message:

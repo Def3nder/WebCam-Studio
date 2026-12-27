@@ -37,13 +37,25 @@ deine persönlichen Einstellungen (Name, Bilder) und wird nicht ins Git-Reposito
 
 | Reiter | Einstellungen |
 |---|---|
-| **Kamera** | Webcam auswählen (Wechsel im laufenden Betrieb), Bild spiegeln, Grafikkarte für die KI |
+| **Kamera** | Webcam, Kameraauflösung, Bildrate und Ausgabeauflösung wählen, Bild spiegeln, Grafikkarte für die KI |
 | **Hintergrund** | echter Raum oder Hintergrundbild, Weichzeichnen und Stärke, Bild beim Zoomen mitbewegen, Bildersammlung: hinzufügen, auswählen, entfernen |
 | **Zoom & Licht** | Auto-Zoom auf den Kopf, Zoomstärke, Nachführtempo, Licht verbessern, Zielhelligkeit, Stärke |
 | **Logo** | anzeigen, Größe, Deckkraft, Logosammlung: hinzufügen, auswählen, entfernen |
 | **Namensschild** | anzeigen, Liste der Namensschilder: neu, bearbeiten, auswählen, löschen |
 
 **Logo und Namensschild platzieren:** in der Vorschau mit der Maus anfassen und verschieben.
+
+Unter **Kameraauflösung** wählst du die gewünschte Eingabegröße. Die Kamera öffnet sich neu.
+**Empfangen** zeigt die tatsächliche Auflösung, falls der Treiber auf eine andere Größe ausweicht.
+Unter **Bildrate für Kamera und Ausgabe (FPS)** wählst du die gewünschte Bildrate für beide Kameras.
+Die Liste zeigt die von Windows für die gewählte Webcam und Kameraauflösung gemeldeten Bildraten.
+Beim Wechsel bleibt die bisherige Bildrate erhalten, wenn sie verfügbar ist. Andernfalls wählt die App die
+nächstniedrigere verfügbare Bildrate oder, falls alle höher sind, die kleinste. Die Statuszeile zeigt die
+tatsächlich gemessenen Bilder pro Sekunde. Bei **ungeprüft** fehlen Treiberprofile und die App bietet
+Standardwerte an. **Keine FPS gemeldet** bedeutet, dass die Auflösung in den gemeldeten Profilen fehlt.
+
+Mit **Ausgabeauflösung** stellst du die Größe des fertigen Bildes für die virtuelle Kamera unabhängig von der
+Webcam ein. Beim Wechsel der Ausgabeauflösung oder Bildrate startet die virtuelle Kamera neu.
 
 Gespiegelt wird nur das Kamerabild; Hintergrundbild, Logo und Namensschild bleiben lesbar. Viele
 Videokonferenz-Apps spiegeln deine eigene Vorschau ohnehin, die anderen Teilnehmer sehen dich ungespiegelt.
@@ -61,6 +73,11 @@ Videokonferenz-Apps spiegeln deine eigene Vorschau ohnehin, die anderen Teilnehm
 Normalerweise änderst du alles im Fenster. Diese Werte gibt es nur in der Datei:
 
 - `camera_width`, `camera_height`, `fps`: angeforderte Kameraauflösung und Bildrate.
+- `camera_backend`: Standard ist `msmf`. Für hohe Bildraten kann `dshow` mit MJPEG helfen.
+  Die Kameranummern können abweichen. Mit `python -m webcam_studio --camera-backend dshow --list-cameras`
+  die Nummer ermitteln (benötigt FFmpeg im PATH), dann z. B. für Kamera 2 mit
+  `python -m webcam_studio --camera-backend dshow --camera 2 --check-camera` die Bildrate messen.
+  Für den Livebetrieb denselben Befehl ohne `--check-camera` verwenden.
 - `output_width`, `output_height`: Größe des Bildes für die virtuelle Kamera.
 - `virtual_camera`: `false` schaltet die Ausgabe an die virtuelle Kamera ab.
 - `matting_height`: Auflösung, in der die KI die Person erkennt (Standard 360; `0` = volle Kameraauflösung).

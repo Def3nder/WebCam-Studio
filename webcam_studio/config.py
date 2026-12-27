@@ -18,9 +18,10 @@ _CORNERS = {
 @dataclass
 class Config:
     camera_index: int = 0
+    camera_backend: str = "msmf"
     camera_width: int = 1280
     camera_height: int = 720
-    fps: int = 30
+    fps: float = 30
     mirror: bool = False      # flip the camera image horizontally (not the background picture or overlays)
 
     output_width: int = 1280
