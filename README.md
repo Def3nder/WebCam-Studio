@@ -33,29 +33,39 @@ Es öffnet sich das Einstellungsfenster mit einer Live-Vorschau. In der Videokon
 Beim ersten Start wird `config.json` aus der Vorlage `example-config.json` angelegt. `config.json` enthält
 deine persönlichen Einstellungen (Name, Bilder) und wird nicht ins Git-Repository übernommen.
 
-## Das Einstellungsfenster
+## Das Fenster
+
+Links die große Live-Vorschau, rechts die Seitenleiste.
+
+**In und unter der Vorschau**
+
+- Mit der Maus über dem Video erscheinen die Schalter: oben links **Kompaktansicht**, **Spiegeln** und
+  **Licht**; links der Zoomregler mit **A** (Auto-Zoom an/aus). „+“ und „−“ ändern die Stärke schrittweise.
+- **Logo und Namensschild:** Ein Klick schaltet aus; an ihrer Stelle erscheint (nur solange die Maus über dem
+  Video ist) ein Platzhalter, ein Klick darauf schaltet wieder ein. Ziehen verschiebt, das **Mausrad** darüber
+  vergrößert oder verkleinert.
+- Unter dem Video: **Pause** friert das Bild ein: Vorschau und virtuelle Kamera zeigen das Standbild, bis du
+  weiterschaltest. Hintergrund, Logo und Namensschild lassen sich dabei noch ändern.
+- **Hintergrundbild zurechtrücken:** Mausrad auf einer freien Fläche holt es näher heran (bis 4×), Ziehen
+  verschiebt es. Jedes Bild merkt sich seinen Ausschnitt.
+  Der Kamera-Zoom ändert den Bild-Zoom nicht; beide werden unabhängig voneinander eingestellt.
+  Mit **Bild mit Bewegungen mitführen** wandert das Bild mit, wenn sich der Kamera-Ausschnitt bewegt
+  (Auto-Zoom oder Verschieben mit Strg), aber nur
+  so weit, dass nie eine Bildkante sichtbar wird. Den Spielraum dafür gibt der Bild-Zoom (anfangs 1,25×).
+- **Kamerabild zurechtrücken:** dasselbe mit gedrückter **Strg**-Taste (ohne Hintergrundbild auch ohne Strg).
+  Der Auto-Zoom bleibt an und folgt dir nur innerhalb dieses Ausschnitts; während du ihn einstellst (und kurz
+  danach), siehst du ihn ganz. Im Reiter **Bild** setzt je ein Knopf Kamera- und Hintergrundbild zurück.
+- Strg+S speichert das aktuelle Bild als PNG.
+- Esc verlässt die Kompaktansicht.
+
+**Seitenleiste**
 
 | Reiter | Einstellungen |
 |---|---|
-| **Kamera** | Webcam, Kameraauflösung, Bildrate und Ausgabeauflösung wählen, Bild spiegeln, Grafikkarte für die KI |
-| **Hintergrund** | echter Raum oder Hintergrundbild, Weichzeichnen und Stärke, Bild beim Zoomen mitbewegen, Bildersammlung: hinzufügen, auswählen, entfernen |
-| **Zoom & Licht** | Auto-Zoom auf den Kopf, Zoomstärke, Nachführtempo, Licht verbessern, Zielhelligkeit, Stärke |
-| **Logo** | anzeigen, Größe, Deckkraft, Logosammlung: hinzufügen, auswählen, entfernen |
-| **Namensschild** | anzeigen, Liste der Namensschilder: neu, bearbeiten, auswählen, löschen |
-
-**Logo und Namensschild platzieren:** in der Vorschau mit der Maus anfassen und verschieben.
-
-Unter **Kameraauflösung** wählst du die gewünschte Eingabegröße. Die Kamera öffnet sich neu.
-**Empfangen** zeigt die tatsächliche Auflösung, falls der Treiber auf eine andere Größe ausweicht.
-Unter **Bildrate für Kamera und Ausgabe (FPS)** wählst du die gewünschte Bildrate für beide Kameras.
-Die Liste zeigt die von Windows für die gewählte Webcam und Kameraauflösung gemeldeten Bildraten.
-Beim Wechsel bleibt die bisherige Bildrate erhalten, wenn sie verfügbar ist. Andernfalls wählt die App die
-nächstniedrigere verfügbare Bildrate oder, falls alle höher sind, die kleinste. Die Statuszeile zeigt die
-tatsächlich gemessenen Bilder pro Sekunde. Bei **ungeprüft** fehlen Treiberprofile und die App bietet
-Standardwerte an. **Keine FPS gemeldet** bedeutet, dass die Auflösung in den gemeldeten Profilen fehlt.
-
-Mit **Ausgabeauflösung** stellst du die Größe des fertigen Bildes für die virtuelle Kamera unabhängig von der
-Webcam ein. Beim Wechsel der Ausgabeauflösung oder Bildrate startet die virtuelle Kamera neu.
+| **Hintergrund** | Weichzeichnen und Stärke; Kacheln: „Original“ (echter Raum) oder eigenes Bild; „+“ fügt Bilder hinzu, „×“ entfernt sie |
+| **Elemente** | Logo (Sammlung, Größe, Deckkraft) und Namensschilder (Liste, neu, bearbeiten, löschen) |
+| **Bild** | Spiegeln, Auto-Zoom mit Stärke und Nachführtempo, Licht mit Zielhelligkeit und Stärke |
+| **Kamera** | Auswahl der Webcam, Kameraauflösung, Bildrate, Ausgabeauflösung, Grafikkarte für die KI oder „Keine“ (dann rechnet der Prozessor) |
 
 Gespiegelt wird nur das Kamerabild; Hintergrundbild, Logo und Namensschild bleiben lesbar. Viele
 Videokonferenz-Apps spiegeln deine eigene Vorschau ohnehin, die anderen Teilnehmer sehen dich ungespiegelt.

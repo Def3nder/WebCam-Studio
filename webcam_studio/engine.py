@@ -9,9 +9,8 @@ import numpy as np
 
 from .cameras import FrameGrabber
 from .config import Config
-from .effects import ImageBackground, LightEnhancer, Logo, NameTag, blend_rgba, blurred_background, composite, place, \
-    to_rgb_float
-from .framing import AutoZoom
+from .effects import ImageBackground, LightEnhancer, Logo, NameTag, blend_rgba, blurred_background, composite, place
+from .framing import AutoZoom, manual_crop
 from .matting import Matting
 
 
@@ -29,6 +28,15 @@ class Pipeline:
         self.nametag = NameTag()
         # Where logo and name tag were drawn in the last output frame (x, y, w, h), for dragging them.
         self.overlay_boxes: dict[str, tuple[int, int, int, int]] = {}
+        self._crop = None  # last auto-zoom crop (x, y, w, h), kept while the picture is paused
+        self._crop_zoom = 0
+        self.frame_size: tuple[int, int] | None = None  # (width, height) of the last rendered camera frame
+        # What the last output frame shows, as fractions (x, y, w, h) of the camera picture.
+        self.visible = (0.0, 0.0, 1.0, 1.0)
+        self._area = None  # hand-picked area the auto-zoom last worked in
+        self._show_area_until = 0.0
+        # How far the camera crop (automatic or by hand) moved the person, in output widths and heights.
+        self.follow = (0.0, 0.0)
 
     def set_device(self, device_id: int) -> None:
         """Run the AI on another graphics adapter (replaces the model session)."""
@@ -38,6 +46,23 @@ class Pipeline:
         """Forget the model's memory of earlier frames and the zoom position (after a camera or mirror change)."""
         self.matting.reset()
         self.zoom.reset()
+        self._crop = None
+        self._area = None
+        self.follow = (0.0, 0.0)
+
+    def show_area(self, seconds: float) -> None:
+        """While the area is being picked by hand, show all of it; the auto-zoom resumes afterwards."""
+        self._show_area_until = time.monotonic() + seconds
+
+    def _auto_crop(self, alpha: np.ndarray, area: tuple[float, ...]) -> tuple[float, ...]:
+        """Auto-zoom on the person inside the area; pixels of the camera frame."""
+        c = self.config
+        (W, H), (ax, ay, aw, ah) = self.frame_size, area
+        sx, sy = alpha.shape[1] / W, alpha.shape[0] / H
+        inside = alpha[int(ay * sy):int(np.ceil((ay + ah) * sy)), int(ax * sx):int(np.ceil((ax + aw) * sx))]
+        x, y, w, h = self.zoom.update(inside, aw, ah, c.output_width / c.output_height, c.autozoom_zoom,
+                                      c.autozoom_speed)
+        return ax + x, ay + y, w, h
 
     def process(self, frame_bgr: np.ndarray) -> np.ndarray:
         """Matting and rendering in one step (used for single images)."""
@@ -55,78 +80,123 @@ class Pipeline:
         mh = self.config.matting_height
         if 0 < mh < H:
             mw = max(2, int(round(W * mh / H / 2)) * 2)
-            frame_bgr = cv2.resize(frame_bgr, (mw, mh), interpolation=cv2.INTER_AREA)
+            # Halve first, then fit: area-averaging straight to an odd ratio is several times slower when
+            # this thread has to share OpenCV's cores with the rendering, and the result looks the same.
+            while frame_bgr.shape[0] >= 2 * mh:
+                frame_bgr = cv2.resize(frame_bgr, (frame_bgr.shape[1] // 2, frame_bgr.shape[0] // 2),
+                                       interpolation=cv2.INTER_AREA)
+            frame_bgr = cv2.resize(frame_bgr, (mw, mh), interpolation=cv2.INTER_LINEAR)
         return self.matting(frame_bgr)
 
-    def render(self, frame_bgr: np.ndarray, small_alpha: np.ndarray) -> np.ndarray:
-        """Return the finished output frame as RGB uint8. The person itself stays at full camera resolution."""
+    def render(self, frame_bgr: np.ndarray, small_alpha: np.ndarray, hold: bool = False) -> np.ndarray:
+        """Return the finished output frame as RGB uint8. The person itself stays at full camera resolution.
+
+        hold: the same still picture is rendered again (pause), so the auto-zoom must not keep moving.
+        """
         c = self.config
         H, W = frame_bgr.shape[:2]
-        alpha = small_alpha
-        if alpha.shape != (H, W):
-            alpha = cv2.resize(alpha, (W, H), interpolation=cv2.INTER_LINEAR)
-
+        self.frame_size = (W, H)
         if c.light:
-            self.light.update(frame_bgr, alpha, c.light_target, c.light_strength)
+            self.light.update(frame_bgr, small_alpha, c.light_target, c.light_strength)
 
         out_size = (c.output_width, c.output_height)
         out_w, out_h = out_size
-        view = None  # camera -> output transform of the auto-zoom
-        if c.autozoom:
-            x, y, w, h = self.zoom.update(small_alpha, W, H, out_w / out_h, c.autozoom_zoom, c.autozoom_speed)
+        view = None  # camera -> output transform of the zoom (automatic or by hand)
+        # The hand-picked area limits what is ever shown; the auto-zoom follows the person inside it.
+        picked = c.view_zoom > 1
+        area = manual_crop(W, H, out_w / out_h, c.view_zoom, c.view_x, c.view_y) if picked else (0, 0, W, H)
+        crop = area if picked else None
+        if c.autozoom and time.monotonic() >= self._show_area_until:
+            if area != self._area:
+                if self._area is None or hold:
+                    self.zoom.reset()
+                else:
+                    self.zoom.start_at((0, 0, area[2], area[3]), c.autozoom_speed)
+                self._area, self._crop = area, None
+            if not hold or self._crop is None or self._crop_zoom != c.autozoom_zoom:
+                if hold:
+                    self.zoom.reset()  # a changed zoom setting applies to the still picture at once
+                self._crop = self._auto_crop(small_alpha, area)
+                self._crop_zoom = c.autozoom_zoom
+            crop = self._crop
+        self.visible, self.follow = (0.0, 0.0, 1.0, 1.0), (0.0, 0.0)
+        if crop is not None:
+            x, y, w, h = crop
+            self.visible = (x / W, y / H, w / W, h / H)
+            self.follow = (float((x + w / 2 - W / 2) / w), float((y + h / 2 - H / 2) / h))
             view = np.array([[out_w / w, 0, -x * out_w / w], [0, out_h / h, -y * out_h / h]], dtype=np.float32)
 
         # The active background is the picture (mode "image") or the camera's own room; blur applies to either.
         blur = c.blur_strength if c.background_blur else 0
         picture = None
         if c.background_mode == "image" and c.background_image:
-            # A static picture is laid out at output size when only the person is zoomed.
-            size = (out_w, out_h) if not c.autozoom_background_image else (W, H)
-            picture = self.background_image.get(c.resolve(c.background_image), *size, blur=blur)
+            # The picture is its own layer at output size with its own zoom; it can move along with the
+            # camera crop, but never so far that its edge shows.
+            zoom, cx, cy = c.background_frame()
+            picture = self.background_image.get(c.resolve(c.background_image), out_w, out_h, blur=blur, zoom=zoom,
+                                                cx=cx, cy=cy, shift=self.follow if c.background_follow else (0, 0))
 
-        static_picture = picture is not None and not c.autozoom_background_image
-        if view is not None and (picture is not None or not blur):
-            # Keep a pixel of padding for bilinear sampling. Camera blur needs the full scene.
-            left, top = max(0, int(x) - 1), max(0, int(y) - 1)
-            right, bottom = int(np.ceil(x + w)) + 1, int(np.ceil(y + h)) + 1
-            crop = np.s_[top:bottom, left:right]
-            frame_bgr = frame_bgr[crop]
-            alpha = alpha[crop]
-            if picture is not None and not static_picture:
-                picture = picture[crop]
-            # Translate the crop origin without rounding the sub-pixel zoom position.
-            view[:, 2] += view[:, :2] @ np.array([left, top], dtype=np.float32)
-
-        foreground = self.light.apply(frame_bgr) if c.light else to_rgb_float(frame_bgr)
-        if static_picture:
-            # Zoom only the person: transform person and mask, then lay them over the unzoomed picture.
-            image = composite(self._to_output(foreground, view, out_size), picture,
-                              self._to_output(alpha, view, out_size))
+        if picture is not None:
+            # Zoom only the person. Person and mask go straight to output size (the mask from its own
+            # small size), so no pixel is computed that does not end up in the picture.
+            person = self._colors(self._to_output(frame_bgr, view, out_size))
+            image = composite(person, picture, self._mask_to_output(small_alpha, (W, H), view, out_size))
         else:
-            background = picture
-            if background is None and blur:
-                background = blurred_background(frame_bgr, alpha, blur)
-            if background is None and c.light:
-                background = to_rgb_float(frame_bgr)
-            image = composite(foreground, background, alpha) if background is not None else foreground
+            # The real room belongs to the camera image: put it together in camera pixels, then zoom.
+            mixed = bool(blur) or c.light  # the room behind differs from the brightened person
+            alpha = cv2.resize(small_alpha, (W, H), interpolation=cv2.INTER_LINEAR) if mixed else None
+            if view is not None and not blur:
+                # Keep a pixel of padding for bilinear sampling. Camera blur needs the full scene.
+                left, top = max(0, int(x) - 1), max(0, int(y) - 1)
+                right, bottom = int(np.ceil(x + w)) + 1, int(np.ceil(y + h)) + 1
+                part = np.s_[top:bottom, left:right]
+                frame_bgr = frame_bgr[part]
+                alpha = None if alpha is None else alpha[part]
+                # Translate the crop origin without rounding the sub-pixel zoom position.
+                view[:, 2] += view[:, :2] @ np.array([left, top], dtype=np.float32)
+            image = self._colors(frame_bgr)
+            if mixed:
+                background = (blurred_background(frame_bgr, alpha, blur) if blur
+                              else cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
+                image = composite(image, background, alpha)
             image = self._to_output(image, view, out_size)
 
         image = np.ascontiguousarray(image)
+        # Boxes are also kept for a switched-off logo or name tag: the window shows a placeholder there.
         boxes: dict[str, tuple[int, int, int, int]] = {}
-        if c.logo and c.logo_image:
-            rgba = self.logo.get(c.resolve(c.logo_image), out_w, c.logo_width)
-            if rgba is not None:
-                x, y = place(c.logo_x, c.logo_y, rgba.shape[1], rgba.shape[0], out_w, out_h)
-                blend_rgba(image, rgba, x, y, c.logo_opacity)
-                boxes["logo"] = (x, y, rgba.shape[1], rgba.shape[0])
-        if c.nametag:
-            rgba = self.nametag.get(c.nametag_name, c.nametag_title, out_h)
-            x, y = place(c.nametag_x, c.nametag_y, rgba.shape[1], rgba.shape[0], out_w, out_h)
+        rgba = self.logo.get(c.resolve(c.logo_image), out_w, c.logo_width) if c.logo_image else None
+        w, h = (rgba.shape[1], rgba.shape[0]) if rgba is not None else (int(out_w * c.logo_width),
+                                                                        int(out_w * c.logo_width / 2))
+        x, y = place(c.logo_x, c.logo_y, w, h, out_w, out_h)
+        if c.logo and rgba is not None:
+            blend_rgba(image, rgba, x, y, c.logo_opacity)
+        boxes["logo"] = (x, y, w, h)
+        rgba = None
+        if c.nametag_name or c.nametag_title:
+            rgba = self.nametag.get(c.nametag_name, c.nametag_title, int(out_h * c.nametag_scale))
+        w, h = (rgba.shape[1], rgba.shape[0]) if rgba is not None else (int(out_w * 0.18 * c.nametag_scale),
+                                                                        int(out_h * 0.09 * c.nametag_scale))
+        x, y = place(c.nametag_x, c.nametag_y, w, h, out_w, out_h)
+        if c.nametag and rgba is not None:
             blend_rgba(image, rgba, x, y)
-            boxes["nametag"] = (x, y, rgba.shape[1], rgba.shape[0])
+        boxes["nametag"] = (x, y, w, h)
         self.overlay_boxes = boxes
 
-        return cv2.convertScaleAbs(image, alpha=255.0)  # saturating float -> uint8
+        return image
+
+    def _colors(self, frame_bgr: np.ndarray) -> np.ndarray:
+        """Camera pixels as RGB, brightened if the light setting is on."""
+        return self.light.apply(frame_bgr) if self.config.light else cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+
+    @staticmethod
+    def _mask_to_output(alpha: np.ndarray, frame_size: tuple[int, int], view: np.ndarray | None,
+                        out_size: tuple[int, int]) -> np.ndarray:
+        """The small person mask laid over the same output pixels as the camera image."""
+        if view is None:
+            return cv2.resize(alpha, out_size, interpolation=cv2.INTER_LINEAR)
+        sx, sy = frame_size[0] / alpha.shape[1], frame_size[1] / alpha.shape[0]
+        to_frame = np.array([[sx, 0, 0.5 * sx - 0.5], [0, sy, 0.5 * sy - 0.5], [0, 0, 1]], dtype=np.float32)
+        return cv2.warpAffine(alpha, view @ to_frame, out_size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
     @staticmethod
     def _to_output(image: np.ndarray, view: np.ndarray | None, out_size: tuple[int, int]) -> np.ndarray:
@@ -164,6 +234,7 @@ class Studio:
         self.latest_output: np.ndarray | None = None
         self.virtual_cam = None
         self.virtual_cam_error = ""
+        self.paused = False  # True: the last picture stays on screen and in the virtual camera
         self._virtual_format: tuple[int, int, float] | None = None
         self._camera_lock = threading.Lock()
         self._grabber: FrameGrabber | None = None
@@ -237,6 +308,9 @@ class Studio:
         seq, grabber = 0, None
         while not self._stop.is_set():
             current = self._grabber
+            if self.paused:
+                time.sleep(0.05)  # nothing new is processed while the picture is frozen
+                continue
             if current is None:
                 time.sleep(0.1)
                 continue
@@ -256,8 +330,9 @@ class Studio:
                 self.status.camera_size = f"{frame.shape[1]} × {frame.shape[0]}"
             self.status.camera_ok, self.status.message = True, ""
             try:
+                mirrored = self.config.mirror
                 frame = self.pipeline.prepare(frame)
-                result = (grabber, frame, self.pipeline.matte(frame))
+                result = (grabber, frame, self.pipeline.matte(frame), mirrored)
             except Exception as error:  # noqa: BLE001 - keep running; show the problem in the window
                 self.status.message = f"Fehler bei der KI: {error}"
                 time.sleep(0.5)
@@ -271,9 +346,13 @@ class Studio:
         frames, started, camera_mark = 0, time.perf_counter(), 0
         last_camera = None
         last_size = None
+        held = None  # (frame, alpha, mirrored) of the last picture, shown again while paused
         while not self._stop.is_set():
+            if self.paused and held is not None:
+                self._render_still(*held)
+                continue
             try:
-                source, frame, alpha = self._matted.get(timeout=0.5)
+                source, frame, alpha, mirrored = self._matted.get(timeout=0.5)
             except queue.Empty:
                 continue
             if source is not self._grabber:
@@ -288,10 +367,8 @@ class Studio:
             except Exception as error:  # noqa: BLE001 - keep running; show the problem in the window
                 self.status.message = f"Fehler beim Zusammensetzen: {error}"
                 continue
-            self.latest_output = out
-            self._configure_output(out.shape[1], out.shape[0], self.config.fps)
-            if self.virtual_cam is not None:
-                self.virtual_cam.send(out)
+            held = (frame, alpha, mirrored)
+            self._publish(out)
             frames += 1
             now = time.perf_counter()
             if now - started >= 1.0:  # current rates over the last second
@@ -300,3 +377,25 @@ class Studio:
                 self.status.output_fps = frames / (now - started)
                 self.status.camera_fps = max(read - camera_mark, 0) / (now - started)
                 frames, started, camera_mark = 0, now, read
+
+    def _publish(self, out: np.ndarray) -> None:
+        """Hand the finished picture to the window and the virtual camera."""
+        self.latest_output = out
+        self._configure_output(out.shape[1], out.shape[0], self.config.fps)
+        if self.virtual_cam is not None:
+            self.virtual_cam.send(out)
+
+    def _render_still(self, frame: np.ndarray, alpha: np.ndarray, mirrored: bool) -> None:
+        """Paused: keep sending the held picture at the frame rate. Settings still apply to it."""
+        started = time.perf_counter()
+        try:
+            self._matted.get_nowait()  # discard a result that was still on its way
+        except queue.Empty:
+            pass
+        if mirrored != self.config.mirror:
+            frame, alpha = cv2.flip(frame, 1), cv2.flip(alpha, 1)
+        try:
+            self._publish(self.pipeline.render(frame, alpha, hold=True))
+        except Exception as error:  # noqa: BLE001 - keep running; show the problem in the window
+            self.status.message = f"Fehler beim Zusammensetzen: {error}"
+        self._stop.wait(max(0.0, 1.0 / max(self.config.fps, 1) - (time.perf_counter() - started)))

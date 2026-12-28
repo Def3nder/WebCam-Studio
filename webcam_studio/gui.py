@@ -1,83 +1,38 @@
-"""Settings window: live preview plus all settings, libraries for backgrounds, logos and name tags,
-and placing logo and name tag by dragging them in the preview. Built with Tkinter (Python standard library)."""
+"""Studio window: large live preview with its quick controls, and a side panel for backgrounds,
+overlays and picture settings. Camera and device settings have their own tab."""
 import ctypes
 import threading
 import tkinter as tk
+from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, ttk
+from tkinter import filedialog, messagebox, ttk
 
 import cv2
-from PIL import Image, ImageOps, ImageTk
+from PIL import Image, ImageTk
 
 from .cameras import list_camera_modes
 from .config import Config, save_config
 from .engine import Studio
+from .framing import MAX_VIEW_ZOOM, manual_crop
+from .gpus import gpu_choices, select_gpu
+from .studio_theme import ACCENT, BG, CARD, LIVE, MUTED, PANEL, TEXT, WARN, font, photo, px, setup
+from .widgets import Button, CardList, CircleButton, ScrollArea, Segment, TileGrid, entry, slider_row, switch_row
 
-PREVIEW_W, PREVIEW_H = 768, 432
-THUMB = (112, 63)
 IMAGE_TYPES = [("Bilder", "*.jpg *.jpeg *.png *.bmp *.webp"), ("Alle Dateien", "*.*")]
-SELECTED_COLOR = "#2f7bf6"
+ADD, ORIGINAL = "\0add", "\0original"  # tile keys that are not file paths
+SIZES = [(960, 540), (1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160)]
+CAMERA_SIZES = sorted(SIZES + [(640, 480), (800, 600), (1280, 960)])
+OUTPUT_SIZES = [(640, 360), *SIZES]
+PANEL_WIDTH = 384
+CTRL = 0x0004  # modifier bit in Tk mouse events
+ZOOM_STEP = 10  # one press of + or - on the zoom slider
+ADJUST_PREVIEW = 1.2  # seconds the whole picked area stays visible after adjusting it
+# overlay: (setting that holds its size, step per wheel notch, smallest, largest)
+SIZES_BY_OVERLAY = {"logo": ("logo_width", 0.01, 0.03, 0.4), "nametag": ("nametag_scale", 0.05, 0.5, 2.5)}
 
 
-def _thumbnail(path: str, fit: bool) -> ImageTk.PhotoImage | None:
-    """Thumbnail of an image file: backgrounds fill the tile, logos fit inside it on a neutral tile."""
-    try:
-        img = Image.open(path).convert("RGBA")
-    except OSError:
-        return None
-    if fit:
-        img.thumbnail((THUMB[0] - 8, THUMB[1] - 8))
-        tile = Image.new("RGBA", THUMB, (90, 96, 108, 255))
-        tile.alpha_composite(img, ((THUMB[0] - img.width) // 2, (THUMB[1] - img.height) // 2))
-        img = tile
-    else:
-        img = ImageOps.fit(img, THUMB)
-    return ImageTk.PhotoImage(img.convert("RGB"))
-
-
-class Gallery(ttk.Frame):
-    """Scrollable grid of image thumbnails. Clicking one selects it."""
-
-    def __init__(self, master, on_select, fit: bool, columns: int = 3, rows_visible: int = 3):
-        super().__init__(master)
-        self._on_select, self._fit, self._columns = on_select, fit, columns
-        height = rows_visible * (THUMB[1] + 10)
-        self._canvas = tk.Canvas(self, height=height, highlightthickness=0)
-        scrollbar = ttk.Scrollbar(self, orient="vertical", command=self._canvas.yview)
-        self._inner = ttk.Frame(self._canvas)
-        self._inner.bind("<Configure>", lambda e: self._canvas.configure(scrollregion=self._canvas.bbox("all")))
-        self._canvas.create_window((0, 0), window=self._inner, anchor="nw")
-        self._canvas.configure(yscrollcommand=scrollbar.set)
-        self._canvas.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
-        self._thumbs: dict[str, ImageTk.PhotoImage | None] = {}
-        self._tiles: dict[str, tk.Frame] = {}
-        self.selected = ""
-
-    def set_items(self, paths: list[str], selected: str) -> None:
-        for child in self._inner.winfo_children():
-            child.destroy()
-        self._tiles.clear()
-        for i, path in enumerate(paths):
-            if path not in self._thumbs:
-                self._thumbs[path] = _thumbnail(path, self._fit)
-            tile = tk.Frame(self._inner, bd=0, padx=3, pady=3)
-            thumb = self._thumbs[path]
-            if thumb is not None:
-                label = tk.Label(tile, image=thumb, bd=0, cursor="hand2")
-            else:
-                label = tk.Label(tile, text="nicht\ngefunden", width=14, height=4, bd=0, fg="#b00")
-            label.pack()
-            label.bind("<Button-1>", lambda e, p=path: self._on_select(p))
-            tile.grid(row=i // self._columns, column=i % self._columns, padx=2, pady=2)
-            self._tiles[path] = tile
-        self.mark(selected)
-
-    def mark(self, selected: str) -> None:
-        self.selected = selected
-        default = self._inner.winfo_toplevel().cget("background")
-        for path, tile in self._tiles.items():
-            tile.configure(background=SELECTED_COLOR if path == selected else default)
+def percent(value: float) -> str:
+    return f"{value * 100:.0f} %"
 
 
 class StudioWindow:
@@ -89,84 +44,70 @@ class StudioWindow:
         self._save_job = None
         self._drag: dict | None = None
         self._hover: str | None = None
+        self._placeholders: tuple = ()
         self._last_frame = None
         self._photo = None
+        self._view = (0, 0, 640, 360)  # position and size of the video inside the preview canvas
+        self._compact = False
+        self._pointer_on_video = False  # the controls on the video only show under the mouse
+        self._restore_geometry = ""
+        self._cameras: list = []
+        self._found_cameras: list | None = None
+        self._rates: list[float] = []
+        self._page = "background"
 
+        setup(root)
         root.title("Webcam Studio")
         root.protocol("WM_DELETE_WINDOW", self.close)
+        width = min(px(1240), root.winfo_screenwidth() - px(40))
+        height = min(px(780), root.winfo_screenheight() - px(90))
+        self._min_size = (min(px(980), width), min(px(620), height))
+        root.minsize(*self._min_size)
+        root.geometry(f"{width}x{height}")
         root.columnconfigure(0, weight=1)
-        root.rowconfigure(0, weight=1)
+        root.columnconfigure(1, minsize=px(PANEL_WIDTH + 16))
+        root.rowconfigure(1, weight=1)
 
-        left = ttk.Frame(root, padding=8)
-        left.grid(row=0, column=0, sticky="nsew")
-        self.canvas = tk.Canvas(left, width=PREVIEW_W, height=PREVIEW_H, background="#111", highlightthickness=0)
-        self.canvas.pack()
-        self._image_id = self.canvas.create_image(0, 0, anchor="nw")
-        self._text_id = self.canvas.create_text(PREVIEW_W // 2, PREVIEW_H // 2, fill="#ddd",
-                                                text="Kamera und KI werden gestartet …", font=("Segoe UI", 14))
-        self._outline_id = self.canvas.create_rectangle(0, 0, 0, 0, outline=SELECTED_COLOR, width=2, dash=(6, 4),
-                                                        state="hidden")
-        self.canvas.bind("<ButtonPress-1>", self._on_press)
-        self.canvas.bind("<B1-Motion>", self._on_drag)
-        self.canvas.bind("<ButtonRelease-1>", self._on_release)
-        self.canvas.bind("<Motion>", self._on_motion)
-        self.status = ttk.Label(left, text="", anchor="w")
-        self.status.pack(fill="x", pady=(6, 0))
-        ttk.Label(left, text="Logo und Namensschild lassen sich in der Vorschau mit der Maus verschieben.",
-                  foreground="#666").pack(fill="x")
+        self._build_header()
+        self._build_stage()
+        self._build_toolbar()
+        self._build_panel()
+        self._bind_state()
+        self._show_page("background")
 
-        tabs = ttk.Notebook(root)
-        tabs.grid(row=0, column=1, sticky="nsew", padx=(0, 8), pady=8)
-        tabs.add(self._camera_tab(tabs), text="Kamera")
-        tabs.add(self._background_tab(tabs), text="Hintergrund")
-        tabs.add(self._zoom_light_tab(tabs), text="Zoom & Licht")
-        tabs.add(self._logo_tab(tabs), text="Logo")
-        tabs.add(self._nametag_tab(tabs), text="Namensschild")
-
+        root.bind("<Escape>", lambda e: self._set_compact(False))
+        root.bind("<Control-s>", lambda e: self._snapshot())
+        threading.Thread(target=self._find_cameras, args=(config.camera_backend,), daemon=True).start()
         threading.Thread(target=self._start_studio, daemon=True).start()
         root.after(40, self._update_preview)
-        root.after(500, self._update_status)
+        root.after(300, self._update_status)
 
-    # --- helpers --------------------------------------------------------------
+    # --- settings ---------------------------------------------------------------
 
-    def _setting(self, var: tk.Variable, attr: str, convert=lambda v: v, then=None) -> tk.Variable:
-        """Keep a Tk variable and a Config attribute in sync; save shortly after a change."""
+    def _setting(self, kind: type, attr: str, then=None) -> tk.Variable:
+        """The one Tk variable of a Config attribute; changes are applied at once and saved shortly after."""
+        if attr in self._vars:
+            return self._vars[attr]
+        var = {bool: tk.BooleanVar, int: tk.DoubleVar, float: tk.DoubleVar, str: tk.StringVar}[kind]()
         var.set(getattr(self.config, attr))
-        self._vars[attr] = var
+        convert = {bool: bool, int: lambda v: int(round(v)), float: lambda v: round(v, 2), str: str}[kind]
 
         def changed(*_):
             try:
                 value = convert(var.get())
             except (tk.TclError, ValueError):
                 return
+            if value == getattr(self.config, attr):
+                return
             setattr(self.config, attr, value)
             if then:
                 then()
+            self._sync_buttons()  # here, after the setting changed: Tk runs separate traces newest first
             self.schedule_save()
 
         var.trace_add("write", changed)
+        self._vars[attr] = var
         return var
-
-    def _check(self, parent, text: str, attr: str, then=None) -> ttk.Checkbutton:
-        var = self._setting(tk.BooleanVar(), attr, bool, then)
-        return ttk.Checkbutton(parent, text=text, variable=var)
-
-    def _slider(self, parent, text: str, attr: str, low: float, high: float, integer: bool) -> ttk.Frame:
-        frame = ttk.Frame(parent)
-        ttk.Label(frame, text=text, width=16).pack(side="left")
-        var = self._setting(tk.DoubleVar(), attr, (lambda v: int(round(v))) if integer else (lambda v: round(v, 2)))
-        value = ttk.Label(frame, width=5, anchor="e")
-        value.pack(side="right")
-        scale = ttk.Scale(frame, from_=low, to=high, variable=var, length=200)
-        scale.pack(side="left", fill="x", expand=True, padx=4)
-
-        def show(*_):
-            v = var.get()
-            value.configure(text=f"{int(round(v))}" if integer else f"{v:.2f}")
-
-        var.trace_add("write", show)
-        show()
-        return frame
 
     def schedule_save(self) -> None:
         if self._save_job is not None:
@@ -181,52 +122,755 @@ class StudioWindow:
         if self.studio is not None:
             self.studio.pipeline.reset_motion()
 
-    # --- tabs -----------------------------------------------------------------
+    # --- header -----------------------------------------------------------------
 
-    def _camera_tab(self, tabs) -> ttk.Frame:
-        tab = ttk.Frame(tabs, padding=10)
-        ttk.Label(tab, text="Eingabequelle (Webcam)").pack(anchor="w")
-        self._cameras = list_camera_modes(self.config.camera_backend)
-        values = [name for name, _ in self._cameras] or [f"Kamera {self.config.camera_index}"]
-        camera = ttk.Combobox(tab, values=values, state="readonly", width=40)
-        camera.current(min(self.config.camera_index, len(values) - 1))
-        camera.bind("<<ComboboxSelected>>", lambda e: self._select_camera(camera.current()))
-        camera.pack(anchor="w", pady=(2, 10))
+    def _build_header(self) -> None:
+        self.header = tk.Frame(self.root, bg=BG)
+        self.header.grid(row=0, column=0, columnspan=2, sticky="ew", padx=px(20), pady=(px(14), px(12)))
+        tk.Label(self.header, image=photo("icon", "video", ACCENT, px(26)), bg=BG).pack(side="left")
+        tk.Label(self.header, text="Webcam Studio", font=font(19, True), bg=BG, fg=TEXT).pack(side="left", padx=px(10))
+        self.live_dot = tk.Label(self.header, text="●", bg=BG, fg=MUTED, font=font(13))
+        self.live_dot.pack(side="left", padx=(px(14), 0))
+        self.live_text = tk.Label(self.header, text="Kamera wird gestartet …", bg=BG, fg=MUTED, font=font(12))
+        self.live_text.pack(side="left", padx=px(6))
 
-        sizes = {(960, 540), (1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160)}
-        inputs = sizes | {(640, 480), (800, 600), (1280, 960)}
-        self._resolution_menu(tab, "Kameraauflösung (angefordert)", inputs, "camera")
-        self.capture_label = ttk.Label(tab, text="", foreground="#666")
-        self.capture_label.pack(anchor="w", pady=(0, 8))
+    # --- preview ------------------------------------------------------------------
 
-        self.fps_label = ttk.Label(tab)
-        self.fps_label.pack(anchor="w")
-        self.fps_menu = ttk.Combobox(tab, state="readonly", width=20)
+    def _build_stage(self) -> None:
+        self.canvas = tk.Canvas(self.root, width=px(480), height=px(270), bg=BG, highlightthickness=0)
+        self.canvas.grid(row=1, column=0, sticky="nsew", padx=(px(20), px(16)))
+        self._image_id = self.canvas.create_image(0, 0, anchor="nw")
+        self._text_id = self.canvas.create_text(0, 0, text="Kamera wird gestartet …", fill=MUTED, font=font(15),
+                                                justify="center")
+        self._outline_id = self.canvas.create_rectangle(0, 0, 0, 0, outline=ACCENT, width=px(2), dash=(6, 4),
+                                                        state="hidden")
+        self.canvas.bind("<Configure>", lambda e: self._layout_preview())
+        self.canvas.bind("<ButtonPress-1>", self._on_press)
+        self.canvas.bind("<B1-Motion>", self._on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        self.canvas.bind("<Motion>", self._on_motion)
+        self.canvas.bind("<Enter>", lambda e: self._show_video_controls(self._on_video(e)))
+        self.canvas.bind("<Leave>", lambda e: self._show_video_controls(False))
+        self.canvas.bind("<MouseWheel>", self._on_wheel)
+
+    def _layout_preview(self) -> None:
+        cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
+        scale = min(cw / self.config.output_width, ch / self.config.output_height)
+        w, h = max(1, round(scale * self.config.output_width)), max(1, round(scale * self.config.output_height))
+        self._view = ((cw - w) // 2, (ch - h) // 2, w, h)
+        self.canvas.coords(self._image_id, self._view[0], self._view[1])
+        self.canvas.coords(self._text_id, cw // 2, ch // 2)
+        self._last_frame = None
+        self._draw_video_controls()
+
+    def _show_video_controls(self, visible: bool) -> None:
+        if self._drag is None or visible:
+            self._pointer_on_video = visible
+            self._draw_video_controls()
+
+    def _draw_video_controls(self) -> None:
+        """Buttons and the zoom slider drawn on top of the video."""
+        c = self.canvas
+        c.delete("overlay")
+        x, y, w, h = self._view
+        if self.paused and w >= px(220):  # always visible: what you see is what the others see
+            bw, bh = px(104), px(28)
+            c.create_image(x + w // 2 - bw // 2, y + px(10), anchor="nw", tags="overlay",
+                           image=photo("rounded", bw, bh, bh // 2, WARN))
+            c.create_text(x + w // 2, y + px(10) + bh // 2, text="Standbild", fill="#10131a", font=font(13, True),
+                          tags="overlay")
+        self._placeholders = self._off_boxes()
+        if w < px(220) or not self._pointer_on_video:
+            return
+        sx, sy = self._scale()
+        for name, (bx, by, bw, bh) in self._placeholders:  # where a switched-off logo or name tag would be
+            left, top = x + int(bx / sx), y + int(by / sy)
+            width, height = max(int(bw / sx), px(44)), max(int(bh / sy), px(24))
+            c.create_image(left, top, anchor="nw", tags="overlay", image=photo(
+                "rounded", width, height, px(8), "#10131a80", "#e8ecf4b0", px(1), True))
+            c.create_text(left + width // 2, top + height // 2, text="Logo" if name == "logo" else "Name",
+                          fill=TEXT, font=font(12), tags="overlay")
+        d = px(34)
+        buttons = [("compact_view", "expand" if self._compact else "compact", False)]
+        if self._compact:
+            buttons.append(("pause_view", "play" if self.paused else "pause", False))  # no toolbar in this window
+        else:
+            buttons.append(("mirror_view", "mirror", self.config.mirror))
+            buttons.append(("light_view", "sun", self.config.light))
+        for i, (tag, symbol, active) in enumerate(buttons):
+            left = x + px(8) + i * (d + px(8))
+            c.create_image(left, y + px(8), anchor="nw", tags=("overlay", tag),
+                           image=photo("rounded", d, d, d // 2, ACCENT if active else "#10131acc"))
+            c.create_image(left + d // 2, y + px(8) + d // 2, tags=("overlay", tag),
+                           image=photo("icon", symbol, TEXT, px(18)))
+        if self._compact or h < px(240):
+            return
+        # vertical zoom slider with the auto-zoom switch "A" above it
+        length, bar, knob = int(h * 0.45), px(30), px(16)
+        left, top = x + px(10), y + (h - length + bar) // 2
+        mid = left + bar // 2
+        on = self.config.autozoom
+        c.create_image(left, top - bar - px(8), anchor="nw", tags=("overlay", "auto_view"),
+                       image=photo("rounded", bar, bar, bar // 2, ACCENT if on else "#10131acc"))
+        c.create_text(mid, top - bar // 2 - px(8), text="A", fill=TEXT, font=font(14, True),
+                      tags=("overlay", "auto_view"))
+        c.create_image(left, top, anchor="nw", tags=("overlay", "zoom"),
+                       image=photo("rounded", bar, length, bar // 2, "#10131aaa"))
+        self._zoom_track = (top + px(28), top + length - px(28))
+        c.create_image(mid, top + px(14), tags=("overlay", "zoom"), image=photo("icon", "plus", TEXT, px(13)))
+        c.create_image(mid, top + length - px(14), tags=("overlay", "zoom"), image=photo("icon", "minus", TEXT, px(13)))
+        y0, y1 = self._zoom_track
+        c.create_line(mid, y0, mid, y1, fill="#5b6578", width=px(3), tags=("overlay", "zoom"))
+        ky = y1 - self.config.autozoom_zoom / 100.0 * (y1 - y0)
+        if on:
+            c.create_line(mid, ky, mid, y1, fill=ACCENT, width=px(3), tags=("overlay", "zoom"))
+        c.create_image(mid, ky, tags=("overlay", "zoom"), image=photo(
+            "rounded", knob, knob, knob // 2, "#ffffff" if on else "#8d99ae"))
+
+    def _off_boxes(self) -> tuple:
+        """(name, box) of logo and name tag where they are switched off."""
+        if self.studio is None:
+            return ()
+        boxes = self.studio.pipeline.overlay_boxes
+        return tuple((name, boxes[name]) for name in ("logo", "nametag")
+                     if name in boxes and not getattr(self.config, name))
+
+    def _control_at(self, event) -> str | None:
+        for item in reversed(self.canvas.find_overlapping(event.x, event.y, event.x, event.y)):
+            for tag in self.canvas.gettags(item):
+                if tag in ("compact_view", "mirror_view", "light_view", "pause_view", "auto_view", "zoom"):
+                    return tag
+        return None
+
+    def _set_zoom(self, event) -> None:
+        y0, y1 = self._zoom_track
+        value = min(max((y1 - event.y) / max(y1 - y0, 1), 0.0), 1.0)
+        self._setting(bool, "autozoom").set(True)  # using the slider means zooming
+        self._setting(int, "autozoom_zoom").set(value * 100)
+
+    def _step_zoom(self, direction: int) -> None:
+        self._setting(bool, "autozoom").set(True)
+        value = min(max(self.config.autozoom_zoom + direction * ZOOM_STEP, 0), 100)
+        self._setting(int, "autozoom_zoom").set(value)
+
+    def _scale(self) -> tuple[float, float]:
+        return self.config.output_width / self._view[2], self.config.output_height / self._view[3]
+
+    def _output_point(self, event) -> tuple[float, float]:
+        sx, sy = self._scale()
+        return (event.x - self._view[0]) * sx, (event.y - self._view[1]) * sy
+
+    def _hit(self, event) -> str | None:
+        if self.studio is None:
+            return None
+        x, y = self._output_point(event)
+        for name in ("nametag", "logo"):
+            box = self.studio.pipeline.overlay_boxes.get(name)
+            if box and box[0] <= x <= box[0] + box[2] and box[1] <= y <= box[1] + box[3]:
+                return name
+        return None
+
+    # framing by hand: wheel and drag on the free picture area -------------------
+    # With a background picture they move the picture; holding Ctrl they move the camera image.
+
+    def _on_video(self, event) -> bool:
+        x, y, w, h = self._view
+        return x <= event.x <= x + w and y <= event.y <= y + h
+
+    def _target(self, event) -> str:
+        """What the mouse moves: the "picture" behind you or the "camera" image."""
+        c = self.config
+        shown = (c.background_mode == "image" and c.background_image and self.studio is not None
+                 and self.studio.pipeline.background_image.source_size)
+        return "picture" if shown and not event.state & CTRL else "camera"
+
+    def _frame(self, target: str) -> tuple[float, float, float]:
+        """(zoom, centre x, centre y) as currently shown."""
+        c = self.config
+        if target == "camera":
+            return c.view_zoom, c.view_x, c.view_y
+        zoom, cx, cy = c.background_frame()
+        dx, dy = self._followed(zoom)
+        x, y, w, h = self._crop_of(target, zoom, cx + dx, cy + dy)
+        return zoom, x + w / 2, y + h / 2
+
+    def _followed(self, zoom: float) -> tuple[float, float]:
+        """How far the picture is moved along right now, as fractions of the picture."""
+        if self.studio is None or not self.config.background_follow:
+            return 0.0, 0.0
+        _, _, w, h = self._crop_of("picture", zoom, 0.5, 0.5)
+        fx, fy = self.studio.pipeline.follow
+        return fx * w, fy * h
+
+    def _crop_of(self, target: str, zoom: float, cx: float, cy: float) -> tuple[float, ...]:
+        """The part these values show, as fractions (x, y, w, h) of the picture or camera image."""
+        c = self.config
+        pipeline = self.studio.pipeline if self.studio is not None else None
+        if target == "picture":
+            size = pipeline.background_image.source_size
+        else:
+            size = pipeline.frame_size if pipeline else None
+        W, H = size or (c.camera_width, c.camera_height)
+        x, y, w, h = manual_crop(W, H, c.output_width / c.output_height, zoom, cx, cy)
+        return x / W, y / H, w / W, h / H
+
+    def _can_move(self, target: str) -> bool:
+        if target == "camera":
+            return self.config.view_zoom > 1.01
+        _, _, w, h = self._crop_of(target, *self._frame(target))
+        return w < 0.995 or h < 0.995
+
+    def _set_frame(self, target: str, zoom: float, cx: float, cy: float, hold: float = ADJUST_PREVIEW) -> None:
+        """Pick the part by hand. For the camera the auto-zoom stays on and follows inside it; while
+        adjusting, all of that part is shown for `hold` seconds, so that you see what you are choosing."""
+        c = self.config
+        zoom = min(max(zoom, 1.0), MAX_VIEW_ZOOM)
+        if zoom < 1.001:
+            zoom = 1.0
+            if target == "camera":
+                cx, cy = 0.5, 0.5
+        x, y, w, h = self._crop_of(target, zoom, cx, cy)
+        zoom, cx, cy = round(zoom, 3), round(x + w / 2, 4), round(y + h / 2, 4)
+        if target == "picture":
+            dx, dy = self._followed(zoom)  # stored without the movement, which is added again when drawing
+            c.background_frames[c.background_image] = [zoom, round(cx - dx, 4), round(cy - dy, 4)]
+        else:
+            c.view_zoom, c.view_x, c.view_y = zoom, cx, cy
+            if self.studio is not None:
+                self.studio.pipeline.show_area(hold)
+        self.schedule_save()
+
+    def _zoom_frame(self, event, notches: int) -> None:
+        target = self._target(event)
+        zoom, cx, cy = self._frame(target)
+        new_zoom = min(max(zoom * 1.1 ** notches, 1.0), MAX_VIEW_ZOOM)
+        if abs(new_zoom - zoom) < 0.001:
+            return
+        # Keep the spot under the mouse where it is.
+        u, v = (event.x - self._view[0]) / self._view[2], (event.y - self._view[1]) / self._view[3]
+        if target == "camera" and self.studio is not None:
+            x, y, w, h = self.studio.pipeline.visible
+        else:
+            x, y, w, h = self._crop_of(target, zoom, cx, cy)
+        _, _, new_w, new_h = self._crop_of(target, new_zoom, cx, cy)
+        self._set_frame(target, new_zoom, x + u * w - u * new_w + new_w / 2, y + v * h - v * new_h + new_h / 2)
+
+    def _drag_frame(self, event) -> None:
+        drag = self._drag
+        target, (zoom, cx, cy) = drag["target"], drag["start"]
+        dx, dy = event.x - drag["x"], event.y - drag["y"]
+        _, _, w, h = self._crop_of(target, zoom, cx, cy)
+        # The picture follows the mouse, so the visible part moves the other way.
+        self._set_frame(target, zoom, cx - dx / self._view[2] * w, cy - dy / self._view[3] * h,
+                        hold=float("inf"))
+
+    def _reset_view(self) -> None:
+        self._set_frame("camera", 1.0, 0.5, 0.5)
+
+    def _reset_background_frame(self) -> None:
+        self.config.background_frames[self.config.background_image] = [1.0, 0.5, 0.5]
+        self.schedule_save()
+
+    def _on_motion(self, event) -> None:
+        if self._drag is None:
+            # The canvas is larger than the video: the controls belong to the video only.
+            if self._on_video(event) != self._pointer_on_video:
+                self._show_video_controls(self._on_video(event))
+            control = self._control_at(event)
+            self._hover = None if control else self._hit(event)
+            movable = self._hover or (self._on_video(event) and self._can_move(self._target(event)))
+            self.canvas.configure(cursor="hand2" if control else "fleur" if movable else "")
+
+    def _on_press(self, event) -> None:
+        control = self._control_at(event)
+        if control == "compact_view":
+            self._set_compact(not self._compact)
+        elif control == "pause_view":
+            self._toggle_pause()
+        elif control in ("mirror_view", "light_view", "auto_view"):
+            self._flip({"mirror_view": "mirror", "light_view": "light", "auto_view": "autozoom"}[control])
+        elif control == "zoom":
+            y0, y1 = self._zoom_track
+            if event.y < y0 - px(8):
+                self._step_zoom(1)
+            elif event.y > y1 + px(8):
+                self._step_zoom(-1)
+            else:
+                self._drag = {"item": "zoom"}
+                self._set_zoom(event)
+        else:
+            start = {"x": event.x, "y": event.y, "moved": False}
+            item = self._hit(event)
+            if item is not None:
+                x, y = self._output_point(event)
+                self._drag = start | {"item": item,
+                                      "dx": x / self.config.output_width - getattr(self.config, f"{item}_x"),
+                                      "dy": y / self.config.output_height - getattr(self.config, f"{item}_y")}
+            elif self._on_video(event):
+                target = self._target(event)
+                if self._can_move(target):
+                    self._drag = start | {"item": "frame", "target": target, "start": self._frame(target)}
+
+    def _on_drag(self, event) -> None:
+        drag = self._drag
+        if drag is None:
+            return
+        item = drag["item"]
+        if item == "zoom":
+            self._set_zoom(event)
+            return
+        if not drag["moved"] and abs(event.x - drag["x"]) + abs(event.y - drag["y"]) < px(4):
+            return  # still a click
+        drag["moved"] = True
+        if item == "frame":
+            self._drag_frame(event)
+            return
+        x, y = self._output_point(event)
+        setattr(self.config, f"{item}_x", min(max(x / self.config.output_width - drag["dx"], 0.0), 1.0))
+        setattr(self.config, f"{item}_y", min(max(y / self.config.output_height - drag["dy"], 0.0), 1.0))
+
+    def _on_release(self, _event) -> None:
+        drag = self._drag
+        if drag is None:
+            return
+        self._drag = None
+        item = drag["item"]
+        if item in ("logo", "nametag") and not drag["moved"]:  # a click switches it on or off
+            self._quick_logo() if item == "logo" else self._quick_nametag()
+        elif item == "frame" and drag["moved"] and drag["target"] == "camera" and self.studio is not None:
+            self.studio.pipeline.show_area(ADJUST_PREVIEW)
+        self.schedule_save()
+        x, y = self.canvas.winfo_pointerxy()
+        pointer = tk.Event()
+        pointer.x, pointer.y = x - self.canvas.winfo_rootx(), y - self.canvas.winfo_rooty()
+        if self.canvas.winfo_containing(x, y) is not self.canvas or not self._on_video(pointer):
+            self._show_video_controls(False)  # released outside the video
+
+    def _on_wheel(self, event) -> None:
+        notches = int(event.delta / 120) or (1 if event.delta > 0 else -1)
+        item = self._hit(event)
+        if item is None:
+            if self._on_video(event) and not self._control_at(event):
+                self._zoom_frame(event, notches)
+            return
+        attr, step, low, high = SIZES_BY_OVERLAY[item]
+        self._setting(float, attr).set(min(max(getattr(self.config, attr) + notches * step, low), high))
+        self._hover = item
+
+    # --- compact view ---------------------------------------------------------------
+
+    def _show_chrome(self, visible: bool) -> None:
+        for widget in (self.header, self.toolbar, self.status, self.panel):
+            widget.grid() if visible else widget.grid_remove()
+        self.root.columnconfigure(1, minsize=px(PANEL_WIDTH + 16) if visible else 0)
+        pad = (px(20), px(16)) if visible else 0
+        self.canvas.grid_configure(padx=pad, rowspan=1 if visible else 3, row=1 if visible else 0)
+
+    def _set_compact(self, active: bool) -> None:
+        """A small always-on-top window that shows only the picture."""
+        if active == self._compact:
+            return
+        self._compact = active
+        if active:
+            self._restore_geometry = self.root.geometry()
+            if self.root.state() == "zoomed":
+                self.root.state("normal")
+                self._restore_geometry = "zoomed"
+            self._show_chrome(False)
+            width = px(420)
+            height = round(width * self.config.output_height / self.config.output_width)
+            self.root.minsize(px(240), px(135))
+            self.root.geometry(f"{width}x{height}")
+        else:
+            self._show_chrome(True)
+            self.root.minsize(*self._min_size)
+            if self._restore_geometry == "zoomed":
+                self.root.state("zoomed")
+            else:
+                self.root.geometry(self._restore_geometry)
+        self.root.attributes("-topmost", active)
+        self.root.after(50, self._layout_preview)
+
+    # --- toolbar under the preview --------------------------------------------------
+
+    def _build_toolbar(self) -> None:
+        self.toolbar = tk.Frame(self.root, bg=BG)
+        self.toolbar.grid(row=2, column=0, sticky="ew", padx=(px(20), px(16)), pady=(px(10), 0))
+        self.toolbar.columnconfigure(0, weight=1)
+        self.pause_button = CircleButton(self.toolbar, "pause", self._toggle_pause, size=56, bg=BG, primary=True)
+        self.pause_button.grid(row=0, column=0)
+        self.status = tk.Label(self.root, bg=BG, fg=MUTED, font=font(11), anchor="w", justify="left")
+        self.status.grid(row=3, column=0, sticky="ew", padx=(px(20), px(16)), pady=(px(6), px(10)))
+
+    def _flip(self, attr: str) -> None:
+        var = self._setting(bool, attr)
+        var.set(not var.get())
+
+    @property
+    def paused(self) -> bool:
+        return self.studio is not None and self.studio.paused
+
+    def _toggle_pause(self) -> None:
+        studio = self.studio
+        if studio is None or (not studio.paused and studio.latest_output is None):
+            return
+        studio.paused = not studio.paused
+        self.pause_button.set(icon="play" if studio.paused else "pause")
+        self._draw_video_controls()
+        self._show_live_state()
+
+    def _quick_logo(self) -> None:
+        if not self.config.logo_image:  # nothing to show yet: open the logo page instead
+            self._open_elements("logo")
+            return
+        self._flip("logo")
+
+    def _quick_nametag(self) -> None:
+        if not (self.config.nametag_name or self.config.nametag_title):
+            self._open_elements("nametag")
+            return
+        self._flip("nametag")
+
+    def _snapshot(self) -> None:
+        if self.studio is None or self.studio.latest_output is None:
+            return
+        frame = self.studio.latest_output
+        name = filedialog.asksaveasfilename(parent=self.root, title="Schnappschuss speichern", defaultextension=".png",
+                                            initialfile=datetime.now().strftime("Webcam-%Y-%m-%d_%H-%M-%S.png"),
+                                            filetypes=[("PNG", "*.png")])
+        if name:
+            try:
+                Image.fromarray(frame).save(name)
+            except OSError as error:
+                messagebox.showerror("Speichern fehlgeschlagen", str(error))
+
+    # --- side panel -----------------------------------------------------------------
+
+    def _build_panel(self) -> None:
+        self.panel = tk.Frame(self.root, bg=PANEL, width=px(PANEL_WIDTH))
+        self.panel.grid(row=1, column=1, rowspan=3, sticky="nsew", padx=(0, px(16)), pady=(0, px(14)))
+        self.panel.pack_propagate(False)
+        nav = tk.Frame(self.panel, bg=PANEL)
+        nav.pack(fill="x", pady=(px(12), px(6)))
+        self._nav, self._pages = {}, {}
+        for column, (key, symbol, title) in enumerate((("background", "picture", "Hintergrund"),
+                                                       ("elements", "layers", "Elemente"),
+                                                       ("picture", "wand", "Bild"),
+                                                       ("camera", "video", "Kamera"))):
+            button = CircleButton(nav, symbol, lambda k=key: self._show_page(k), label=title)
+            button.grid(row=0, column=column)
+            nav.columnconfigure(column, weight=1)
+            self._nav[key] = button
+        for key, build in (("background", self._background_page), ("elements", self._elements_page),
+                           ("picture", self._picture_page), ("camera", self._camera_page)):
+            area = ScrollArea(self.panel)
+            build(area.body)
+            self._pages[key] = area
+
+    def _show_page(self, key: str) -> None:
+        self._page = key
+        for name, page in self._pages.items():
+            if name == key:
+                page.pack(fill="both", expand=True, padx=(px(16), px(6)), pady=(px(6), px(12)))
+            else:
+                page.pack_forget()
+        for name, button in self._nav.items():
+            button.set(active=name == key)
+
+    @staticmethod
+    def _heading(parent, text: str, top: int = 16) -> None:
+        tk.Label(parent, text=text, bg=PANEL, fg=TEXT, font=font(15, True), anchor="w").pack(
+            fill="x", pady=(px(top), px(8)))
+
+    @staticmethod
+    def _hint(parent, text: str) -> tk.Label:
+        label = tk.Label(parent, text=text, bg=PANEL, fg=MUTED, font=font(11), anchor="w", justify="left",
+                         wraplength=px(PANEL_WIDTH - 44))
+        label.pack(fill="x", pady=(px(8), 0))
+        return label
+
+    # background -----------------------------------------------------------------------
+
+    def _background_page(self, page) -> None:
+        blur = self._setting(bool, "background_blur", then=self._update_blur_slider)
+        switch_row(page, "Hintergrund weichzeichnen", blur).pack(fill="x", pady=(px(4), px(6)))
+        holder = tk.Frame(page, bg=PANEL)
+        holder.pack(fill="x")
+        strength = self._setting(int, "blur_strength")
+        self.blur_slider = slider_row(holder, "Stärke", strength, 5, 60, lambda v: f"{v:.0f}")
+        self._update_blur_slider()
+
+        self._heading(page, "Hintergründe")
+        self.bg_tiles = TileGrid(page, self._select_background, self._remove_background)
+        self.bg_tiles.pack(fill="x")
+        self._refresh_backgrounds()
+        self._hint(page, "„+“ fügt eigene Bilder hinzu, „×“ auf einer Kachel entfernt sie.")
+        follow = self._setting(bool, "background_follow")
+        switch_row(page, "Bild mit Bewegungen mitführen", follow).pack(fill="x", pady=(px(16), 0))
+        self._hint(page, "Wandert mit, wenn sich der Kamera-Ausschnitt bewegt (Auto-Zoom oder Strg + Ziehen), "
+                         "soweit das Bild Spielraum hat. Mehr Bild-Zoom (Mausrad) gibt ihm mehr.")
+
+    def _update_blur_slider(self) -> None:
+        if self.config.background_blur:
+            self.blur_slider.pack(fill="x")
+        else:
+            self.blur_slider.pack_forget()
+            self.blur_slider.master.configure(height=1)
+
+    def _background_key(self) -> str:
+        return self.config.background_image if self.config.background_mode == "image" else ORIGINAL
+
+    def _refresh_backgrounds(self) -> None:
+        tiles = [{"key": ORIGINAL, "icon": "person", "label": "Original"}]
+        tiles += [{"key": p, "image": p, "removable": True} for p in self.config.backgrounds]
+        tiles.append({"key": ADD, "add": True})
+        self.bg_tiles.set_tiles(tiles, self._background_key())
+
+    def _select_background(self, key: str) -> None:
+        if key == ADD:
+            added = self._add_files(self.config.backgrounds, "Hintergrundbilder auswählen")
+            if not added:
+                return
+            key = added[-1]
+            self.config.background_image = key
+            self._setting(str, "background_mode").set("image")
+            self._refresh_backgrounds()
+        elif key == ORIGINAL:
+            self._setting(str, "background_mode").set("camera")
+        else:
+            self.config.background_image = key
+            self._setting(str, "background_mode").set("image")  # choosing a picture means using it
+        self.bg_tiles.select(self._background_key())
+        self.schedule_save()
+
+    def _remove_background(self, path: str) -> None:
+        if path in self.config.backgrounds:
+            self.config.backgrounds.remove(path)
+            self.config.background_frames.pop(path, None)
+        if path == self.config.background_image:
+            self.config.background_image = ""
+            self._setting(str, "background_mode").set("camera")
+        self._refresh_backgrounds()
+        self.schedule_save()
+
+    # logo and name tag ------------------------------------------------------------------
+
+    def _elements_page(self, page) -> None:
+        self.element_tabs = Segment(page, [("logo", "Logo"), ("nametag", "Namensschild")], self._show_element)
+        self.element_tabs.pack(fill="x", pady=(px(4), px(12)))
+        self._element_frames = {"logo": tk.Frame(page, bg=PANEL), "nametag": tk.Frame(page, bg=PANEL)}
+        self._logo_section(self._element_frames["logo"])
+        self._nametag_section(self._element_frames["nametag"])
+        self._show_element("logo")
+
+    def _show_element(self, key: str) -> None:
+        for name, frame in self._element_frames.items():
+            if name == key:
+                frame.pack(fill="x")
+            else:
+                frame.pack_forget()
+
+    def _open_elements(self, key: str) -> None:
+        self._show_page("elements")
+        self.element_tabs.select(key)
+
+    def _logo_section(self, page) -> None:
+        switch_row(page, "Logo anzeigen", self._setting(bool, "logo")).pack(fill="x", pady=(0, px(12)))
+        self.logo_tiles = TileGrid(page, self._select_logo, self._remove_logo)
+        self.logo_tiles.pack(fill="x", pady=(0, px(14)))
+        self._refresh_logos()
+        slider_row(page, "Größe", self._setting(float, "logo_width"), *SIZES_BY_OVERLAY["logo"][2:], percent).pack(fill="x")
+        slider_row(page, "Deckkraft", self._setting(float, "logo_opacity"), 0.1, 1.0, percent).pack(
+            fill="x", pady=(px(8), 0))
+        self._hint(page, "In der Vorschau: mit der Maus verschieben, mit dem Mausrad vergrößern oder verkleinern. "
+                         "PNG mit transparentem Hintergrund sieht am besten aus.")
+
+    def _refresh_logos(self) -> None:
+        tiles = [{"key": p, "image": p, "fit": True, "removable": True} for p in self.config.logos]
+        tiles.append({"key": ADD, "add": True})
+        self.logo_tiles.set_tiles(tiles, self.config.logo_image)
+
+    def _select_logo(self, key: str) -> None:
+        if key == ADD:
+            added = self._add_files(self.config.logos, "Logos auswählen")
+            if not added:
+                return
+            key = added[-1]
+            self.config.logo_image = key
+            self._refresh_logos()
+        self.config.logo_image = key
+        self.logo_tiles.select(key)
+        self._setting(bool, "logo").set(True)  # choosing a logo means showing it
+        self._sync_buttons()
+        self.schedule_save()
+
+    def _remove_logo(self, path: str) -> None:
+        logos = self.config.logos
+        if path not in logos:
+            return
+        index = logos.index(path)
+        logos.remove(path)
+        if path == self.config.logo_image:
+            self.config.logo_image = logos[min(index, len(logos) - 1)] if logos else ""
+            if not logos:
+                self._setting(bool, "logo").set(False)
+        self._refresh_logos()
+        self._sync_buttons()
+        self.schedule_save()
+
+    def _nametag_section(self, page) -> None:
+        switch_row(page, "Namensschild anzeigen", self._setting(bool, "nametag")).pack(fill="x", pady=(0, px(12)))
+        self.tag_list = CardList(page, self._select_nametag, self._delete_nametag)
+        self.tag_list.pack(fill="x")
+        Button(page, "Neues Namensschild", self._new_nametag, "plus", bg=PANEL, stretch=True).pack(
+            fill="x", pady=(px(8), px(14)))
+        self._tag_name, self._tag_title = tk.StringVar(), tk.StringVar()
+        self._filling_tag = False
+        tk.Label(page, text="Name", bg=PANEL, fg=MUTED, font=font(12), anchor="w").pack(fill="x")
+        self.name_entry = entry(page, self._tag_name)
+        self.name_entry.pack(fill="x", pady=(px(2), px(8)))
+        tk.Label(page, text="Titel / Firma", bg=PANEL, fg=MUTED, font=font(12), anchor="w").pack(fill="x")
+        entry(page, self._tag_title).pack(fill="x", pady=(px(2), 0))
+        slider_row(page, "Größe", self._setting(float, "nametag_scale"), *SIZES_BY_OVERLAY["nametag"][2:], percent).pack(
+            fill="x", pady=(px(12), 0))
+        self._hint(page, "In der Vorschau: mit der Maus verschieben, mit dem Mausrad vergrößern oder verkleinern.")
+        current = {"name": self.config.nametag_name, "title": self.config.nametag_title}
+        self._tag_index = self.config.nametags.index(current) if current in self.config.nametags else None
+        self._refresh_nametags()
+        self._tag_name.trace_add("write", lambda *_: self._edit_nametag())
+        self._tag_title.trace_add("write", lambda *_: self._edit_nametag())
+
+    def _refresh_nametags(self) -> None:
+        self.tag_list.set_items([(t["name"], t.get("title", "")) for t in self.config.nametags], self._tag_index)
+        self._filling_tag = True
+        self._tag_name.set(self.config.nametag_name)
+        self._tag_title.set(self.config.nametag_title)
+        self._filling_tag = False
+
+    def _use_nametag(self, index: int | None) -> None:
+        self._tag_index = index
+        tag = self.config.nametags[index] if index is not None else {"name": "", "title": ""}
+        self.config.nametag_name, self.config.nametag_title = tag["name"], tag.get("title", "")
+        self._refresh_nametags()
+        self._sync_buttons()
+        self.schedule_save()
+
+    def _select_nametag(self, index: int) -> None:
+        self._use_nametag(index)
+
+    def _new_nametag(self) -> None:
+        self.config.nametags.append({"name": "Neuer Name", "title": ""})
+        self._use_nametag(len(self.config.nametags) - 1)
+        self.name_entry.field.focus_set()
+        self.name_entry.field.select_range(0, "end")
+
+    def _edit_nametag(self) -> None:
+        """Typing changes the selected name tag directly; typing without a selection creates one."""
+        if self._filling_tag:
+            return
+        tag = {"name": self._tag_name.get(), "title": self._tag_title.get()}
+        if self._tag_index is None:
+            self.config.nametags.append(tag)
+            self._tag_index = len(self.config.nametags) - 1
+        else:
+            self.config.nametags[self._tag_index] = tag
+        self.config.nametag_name, self.config.nametag_title = tag["name"], tag["title"]
+        self.tag_list.set_items([(t["name"], t.get("title", "")) for t in self.config.nametags], self._tag_index)
+        self._sync_buttons()
+        self.schedule_save()
+
+    def _delete_nametag(self, index: int) -> None:
+        del self.config.nametags[index]
+        if not self.config.nametags:
+            self._setting(bool, "nametag").set(False)
+            self._use_nametag(None)
+            return
+        selected = self._tag_index
+        if selected is None or selected == index:
+            selected = min(index, len(self.config.nametags) - 1)
+        elif selected > index:
+            selected -= 1
+        self._use_nametag(selected)
+
+    # picture settings ---------------------------------------------------------------------
+
+    def _picture_page(self, page) -> None:
+        mirror = self._setting(bool, "mirror", then=self._mirror_changed)
+        switch_row(page, "Bild spiegeln", mirror).pack(fill="x", pady=(px(4), 0))
+        self._heading(page, "Zoom", 20)
+        zoom = self._setting(bool, "autozoom", then=self._zoom_changed)
+        switch_row(page, "Automatisch auf den Kopf zoomen", zoom).pack(fill="x", pady=(0, px(10)))
+        slider_row(page, "Zoomstärke", self._setting(int, "autozoom_zoom", then=self._draw_video_controls), 0, 100,
+                   lambda v: f"{v:.0f}").pack(fill="x")
+        slider_row(page, "Nachführtempo", self._setting(int, "autozoom_speed"), 0, 100, lambda v: f"{v:.0f}").pack(
+            fill="x", pady=(px(8), 0))
+        self._hint(page, "Mausrad auf einer freien Fläche im Bild vergrößert, Ziehen verschiebt: das "
+                         "Hintergrundbild, mit gedrückter Strg-Taste (oder ohne Bild) das Kamerabild. Der "
+                         "Auto-Zoom folgt dir nur innerhalb des Kamera-Ausschnitts.")
+        Button(page, "Ganzes Kamerabild zeigen", self._reset_view, bg=PANEL, stretch=True).pack(
+            fill="x", pady=(px(8), 0))
+        Button(page, "Ganzes Hintergrundbild zeigen", self._reset_background_frame, bg=PANEL, stretch=True).pack(
+            fill="x", pady=(px(8), 0))
+        self._heading(page, "Licht", 20)
+        light = self._setting(bool, "light")
+        switch_row(page, "Licht verbessern", light).pack(fill="x", pady=(0, px(10)))
+        slider_row(page, "Zielhelligkeit", self._setting(float, "light_target"), 0.2, 0.8, percent).pack(fill="x")
+        slider_row(page, "Stärke", self._setting(float, "light_strength"), 0.0, 1.0, percent).pack(
+            fill="x", pady=(px(8), 0))
+        Button(page, "Zoom und Licht auf Standard", self._reset_picture, bg=PANEL, stretch=True).pack(
+            fill="x", pady=(px(20), 0))
+
+    def _mirror_changed(self) -> None:
+        self.config.view_x = round(1.0 - self.config.view_x, 4)  # keep showing the same part of the room
+        self._reset_motion()
+        self._draw_video_controls()
+
+    def _zoom_changed(self) -> None:
+        self._reset_motion()
+        self._draw_video_controls()
+
+    def _reset_picture(self) -> None:
+        defaults = Config()
+        for attr in ("autozoom_zoom", "autozoom_speed", "light_target", "light_strength"):
+            self._vars[attr].set(getattr(defaults, attr))
+
+    # camera and devices -----------------------------------------------------------------
+
+    def _camera_page(self, page) -> None:
+        self._heading(page, "Kamera", 4)
+        self.camera_menu = ttk.Combobox(page, state="disabled", font=font(13))
+        self.camera_menu.set("Kameras werden gesucht …")
+        self.camera_menu.pack(fill="x", pady=(0, px(8)))
+        self.camera_menu.bind("<<ComboboxSelected>>", lambda e: self._select_camera(self.camera_menu.current()))
+        self.capture_menu = self._menu(page, "Kameraauflösung", CAMERA_SIZES, "camera")
+        self.capture_label = self._hint(page, "")
+        self.fps_label = tk.Label(page, text="Bildrate (FPS)", bg=PANEL, fg=MUTED, font=font(12), anchor="w")
+        self.fps_label.pack(fill="x", pady=(px(8), px(2)))
+        self.fps_menu = ttk.Combobox(page, state="disabled", font=font(13))
+        self.fps_menu.pack(fill="x")
         self.fps_menu.bind("<<ComboboxSelected>>", self._select_fps)
-        self.fps_menu.pack(anchor="w", pady=(2, 8))
-        if self._update_fps():
-            self.schedule_save()
-        self._resolution_menu(tab, "Ausgabeauflösung", sizes | {(640, 360)}, "output")
 
-        self._check(tab, "Bild spiegeln", "mirror", then=self._reset_motion).pack(anchor="w", pady=2)
+        self._heading(page, "Ausgabe", 20)
+        self._menu(page, "Ausgabeauflösung", OUTPUT_SIZES, "output")
+        self.vcam_label = self._hint(page, "")
 
-        ttk.Label(tab, text="KI-Berechnung auf").pack(anchor="w", pady=(12, 0))
-        device = ttk.Combobox(tab, values=["Grafikkarte 0", "Grafikkarte 1", "Grafikkarte 2"], state="readonly",
-                              width=20)
-        device.current(min(self.config.dml_device_id, 2))
-        device.bind("<<ComboboxSelected>>", lambda e: self._select_device(device.current()))
-        device.pack(anchor="w", pady=2)
-        ttk.Label(tab, text="Welche Nummer welche Karte ist und wie schnell sie ist:\n"
-                            "python -m webcam_studio --benchmark", foreground="#666").pack(anchor="w")
+        self._heading(page, "KI-Berechnung", 20)
+        gpus = gpu_choices(self.config.dml_device_id)
+        device = ttk.Combobox(page, values=[gpu.name for gpu in gpus], state="readonly", font=font(13))
+        device.current(gpus.index(select_gpu(self.config.dml_device_id)))
+        device.bind("<<ComboboxSelected>>", lambda e: self._select_device(gpus[device.current()].device_id))
+        device.pack(fill="x")
+        self._hint(page, "Ohne Grafikkarte ist die KI deutlich langsamer. Wie schnell jede Wahl ist, zeigt der "
+                         "Befehl python -m webcam_studio --benchmark")
 
-        self.vcam_label = ttk.Label(tab, text="", wraplength=330, justify="left")
-        self.vcam_label.pack(anchor="w", pady=(16, 0))
-        return tab
-
-    def _resolution_menu(self, tab, label: str, sizes: set[tuple[int, int]], target: str) -> None:
+    def _menu(self, page, label: str, sizes: list[tuple[int, int]], target: str) -> ttk.Combobox:
         width, height = f"{target}_width", f"{target}_height"
         selected = getattr(self.config, width), getattr(self.config, height)
-        choices = sorted(sizes | {selected})
+        choices = sorted(set(sizes) | {selected})
+        tk.Label(page, text=label, bg=PANEL, fg=MUTED, font=font(12), anchor="w").pack(fill="x", pady=(0, px(2)))
+        menu = ttk.Combobox(page, values=[f"{w} × {h}" for w, h in choices], state="readonly", font=font(13))
+        menu.current(choices.index(selected))
+        menu.pack(fill="x")
 
         def select(_event):
             size = choices[menu.current()]
@@ -238,91 +882,25 @@ class StudioWindow:
                 self._apply_camera_mode()
             else:
                 self.schedule_save()
+                self._layout_preview()
 
-        ttk.Label(tab, text=label).pack(anchor="w")
-        menu = ttk.Combobox(tab, values=[f"{w} × {h}" for w, h in choices], state="readonly", width=20)
-        menu.current(choices.index(selected))
         menu.bind("<<ComboboxSelected>>", select)
-        menu.pack(anchor="w", pady=(2, 6))
+        return menu
 
-    def _background_tab(self, tabs) -> ttk.Frame:
-        tab = ttk.Frame(tabs, padding=10)
-        mode = self._setting(tk.StringVar(), "background_mode")
-        row = ttk.Frame(tab)
-        row.pack(anchor="w")
-        ttk.Radiobutton(row, text="Echter Raum", value="camera", variable=mode).pack(side="left")
-        ttk.Radiobutton(row, text="Hintergrundbild", value="image", variable=mode).pack(side="left", padx=12)
+    # --- camera and AI device -------------------------------------------------------
 
-        self._check(tab, "Hintergrund weichzeichnen", "background_blur").pack(anchor="w", pady=(8, 2))
-        self._slider(tab, "Unschärfe", "blur_strength", 5, 60, True).pack(fill="x", pady=2)
-        self._check(tab, "Hintergrundbild beim Zoomen mitbewegen", "autozoom_background_image").pack(anchor="w",
-                                                                                                   pady=(2, 8))
-        ttk.Label(tab, text="Hintergrundbilder").pack(anchor="w")
-        self.bg_gallery = Gallery(tab, self._select_background, fit=False)
-        self.bg_gallery.pack(fill="both", expand=True, pady=4)
-        self.bg_gallery.set_items(self.config.backgrounds, self.config.background_image)
-        buttons = ttk.Frame(tab)
-        buttons.pack(fill="x")
-        ttk.Button(buttons, text="Bilder hinzufügen …", command=self._add_backgrounds).pack(side="left")
-        ttk.Button(buttons, text="Ausgewähltes entfernen", command=self._remove_background).pack(side="left", padx=6)
-        return tab
+    def _find_cameras(self, backend: str) -> None:
+        # Takes a few seconds; the result is picked up by _update_status (Tk is not thread-safe).
+        self._found_cameras = list_camera_modes(backend)
 
-    def _zoom_light_tab(self, tabs) -> ttk.Frame:
-        tab = ttk.Frame(tabs, padding=10)
-        self._check(tab, "Automatisch auf den Kopf zoomen", "autozoom", then=self._reset_motion).pack(anchor="w")
-        self._slider(tab, "Zoom", "autozoom_zoom", 0, 100, True).pack(fill="x", pady=2)
-        self._slider(tab, "Nachführtempo", "autozoom_speed", 0, 100, True).pack(fill="x", pady=2)
-        ttk.Separator(tab).pack(fill="x", pady=12)
-        self._check(tab, "Licht verbessern", "light").pack(anchor="w")
-        self._slider(tab, "Zielhelligkeit", "light_target", 0.2, 0.8, False).pack(fill="x", pady=2)
-        self._slider(tab, "Stärke", "light_strength", 0.0, 1.0, False).pack(fill="x", pady=2)
-        return tab
-
-    def _logo_tab(self, tabs) -> ttk.Frame:
-        tab = ttk.Frame(tabs, padding=10)
-        self._check(tab, "Logo anzeigen", "logo").pack(anchor="w")
-        self._slider(tab, "Größe", "logo_width", 0.03, 0.4, False).pack(fill="x", pady=2)
-        self._slider(tab, "Deckkraft", "logo_opacity", 0.1, 1.0, False).pack(fill="x", pady=2)
-        ttk.Label(tab, text="Logos (PNG mit transparentem Hintergrund sieht am besten aus)").pack(anchor="w",
-                                                                                                pady=(8, 0))
-        self.logo_gallery = Gallery(tab, self._select_logo, fit=True)
-        self.logo_gallery.pack(fill="both", expand=True, pady=4)
-        self.logo_gallery.set_items(self.config.logos, self.config.logo_image)
-        buttons = ttk.Frame(tab)
-        buttons.pack(fill="x")
-        ttk.Button(buttons, text="Logos hinzufügen …", command=self._add_logos).pack(side="left")
-        ttk.Button(buttons, text="Ausgewähltes entfernen", command=self._remove_logo).pack(side="left", padx=6)
-        ttk.Label(tab, text="Platzieren: das Logo in der Vorschau mit der Maus ziehen.", foreground="#666").pack(
-            anchor="w", pady=(8, 0))
-        return tab
-
-    def _nametag_tab(self, tabs) -> ttk.Frame:
-        tab = ttk.Frame(tabs, padding=10)
-        self._check(tab, "Namensschild anzeigen", "nametag").pack(anchor="w")
-        ttk.Label(tab, text="Namensschilder").pack(anchor="w", pady=(8, 0))
-        self.tag_list = tk.Listbox(tab, height=7, exportselection=False, activestyle="none")
-        self.tag_list.pack(fill="both", expand=True, pady=4)
-        self.tag_list.bind("<<ListboxSelect>>", lambda e: self._select_nametag())
-        form = ttk.Frame(tab)
-        form.pack(fill="x", pady=4)
-        ttk.Label(form, text="Name", width=8).grid(row=0, column=0, sticky="w")
-        self.tag_name = ttk.Entry(form, width=34)
-        self.tag_name.grid(row=0, column=1, sticky="ew", pady=2)
-        ttk.Label(form, text="Titel", width=8).grid(row=1, column=0, sticky="w")
-        self.tag_title = ttk.Entry(form, width=34)
-        self.tag_title.grid(row=1, column=1, sticky="ew", pady=2)
-        form.columnconfigure(1, weight=1)
-        buttons = ttk.Frame(tab)
-        buttons.pack(fill="x")
-        ttk.Button(buttons, text="Neu", command=self._new_nametag).pack(side="left")
-        ttk.Button(buttons, text="Übernehmen", command=self._apply_nametag).pack(side="left", padx=6)
-        ttk.Button(buttons, text="Löschen", command=self._delete_nametag).pack(side="left")
-        ttk.Label(tab, text="Platzieren: das Namensschild in der Vorschau mit der Maus ziehen.",
-                  foreground="#666").pack(anchor="w", pady=(8, 0))
-        self._refresh_nametags()
-        return tab
-
-    # --- camera and AI device ----------------------------------------------------
+    def _show_cameras(self, cameras: list) -> None:
+        self._cameras = cameras
+        names = [name for name, _ in cameras] or [f"Kamera {self.config.camera_index}"]
+        self.camera_menu.configure(values=names, state="readonly")
+        self.camera_menu.current(min(self.config.camera_index, len(names) - 1))
+        if self._update_fps():
+            self.schedule_save()
+            self._reopen_camera()
 
     def _start_studio(self) -> None:
         try:
@@ -350,7 +928,7 @@ class StudioWindow:
         self._reopen_camera()
 
     def _update_fps(self) -> bool:
-        """Refresh the menu before opening the camera. Return whether the requested rate changed."""
+        """Refresh the frame rate menu before opening the camera. Return whether the requested rate changed."""
         c = self.config
         modes = self._cameras[c.camera_index][1] if 0 <= c.camera_index < len(self._cameras) else {}
         self.fps_label.configure(text="Bildrate für Kamera und Ausgabe (FPS)" if modes else "Bildrate (FPS, ungeprüft)")
@@ -387,44 +965,6 @@ class StudioWindow:
         if self.studio is not None:
             threading.Thread(target=self.studio.pipeline.set_device, args=(device,), daemon=True).start()
 
-    # --- backgrounds and logos ------------------------------------------------------
-
-    def _select_background(self, path: str) -> None:
-        self.config.background_image = path
-        self._vars["background_mode"].set("image")  # choosing a picture means using it
-        self.bg_gallery.mark(path)
-        self.schedule_save()
-
-    def _add_backgrounds(self) -> None:
-        added = self._add_files(self.config.backgrounds, "Hintergrundbilder auswählen")
-        if added:
-            self.bg_gallery.set_items(self.config.backgrounds, self.config.background_image)
-            self._select_background(added[-1])
-
-    def _remove_background(self) -> None:
-        self.config.background_image = self._remove_selected(self.config.backgrounds, self.config.background_image)
-        if not self.config.background_image:
-            self._vars["background_mode"].set("camera")
-        self.bg_gallery.set_items(self.config.backgrounds, self.config.background_image)
-        self.schedule_save()
-
-    def _select_logo(self, path: str) -> None:
-        self.config.logo_image = path
-        self._vars["logo"].set(True)  # choosing a logo means showing it
-        self.logo_gallery.mark(path)
-        self.schedule_save()
-
-    def _add_logos(self) -> None:
-        added = self._add_files(self.config.logos, "Logos auswählen")
-        if added:
-            self.logo_gallery.set_items(self.config.logos, self.config.logo_image)
-            self._select_logo(added[-1])
-
-    def _remove_logo(self) -> None:
-        self.config.logo_image = self._remove_selected(self.config.logos, self.config.logo_image)
-        self.logo_gallery.set_items(self.config.logos, self.config.logo_image)
-        self.schedule_save()
-
     def _add_files(self, library: list[str], title: str) -> list[str]:
         chosen = filedialog.askopenfilenames(parent=self.root, title=title, filetypes=IMAGE_TYPES)
         added = []
@@ -435,159 +975,81 @@ class StudioWindow:
             added.append(path)
         return added
 
-    @staticmethod
-    def _remove_selected(library: list[str], selected: str) -> str:
-        """Remove the selected entry; return the new selection (the neighbour, or nothing)."""
-        if selected not in library:
-            return selected
-        index = library.index(selected)
-        library.remove(selected)
-        return library[min(index, len(library) - 1)] if library else ""
+    # --- periodic updates -----------------------------------------------------------
 
-    # --- name tags ---------------------------------------------------------------
+    def _bind_state(self) -> None:
+        self._setting(str, "background_mode")
+        self._sync_buttons()
 
-    def _refresh_nametags(self) -> None:
-        self.tag_list.delete(0, "end")
-        current = {"name": self.config.nametag_name, "title": self.config.nametag_title}
-        for i, tag in enumerate(self.config.nametags):
-            self.tag_list.insert("end", f"{tag['name']}  –  {tag['title']}" if tag.get("title") else tag["name"])
-            if tag == current:
-                self.tag_list.selection_set(i)
-        self._fill_nametag_form()
-
-    def _fill_nametag_form(self) -> None:
-        self.tag_name.delete(0, "end")
-        self.tag_name.insert(0, self.config.nametag_name)
-        self.tag_title.delete(0, "end")
-        self.tag_title.insert(0, self.config.nametag_title)
-
-    def _select_nametag(self) -> None:
-        selection = self.tag_list.curselection()
-        if not selection:
-            return
-        tag = self.config.nametags[selection[0]]
-        self.config.nametag_name, self.config.nametag_title = tag["name"], tag.get("title", "")
-        self._fill_nametag_form()
-        self.schedule_save()
-
-    def _new_nametag(self) -> None:
-        self.config.nametags.append({"name": "Neuer Name", "title": ""})
-        self.config.nametag_name, self.config.nametag_title = "Neuer Name", ""
-        self._refresh_nametags()
-        self.tag_name.focus_set()
-        self.tag_name.select_range(0, "end")
-        self.schedule_save()
-
-    def _apply_nametag(self) -> None:
-        tag = {"name": self.tag_name.get().strip() or "Name", "title": self.tag_title.get().strip()}
-        selection = self.tag_list.curselection()
-        if selection:
-            self.config.nametags[selection[0]] = tag
-        else:
-            self.config.nametags.append(tag)
-        self.config.nametag_name, self.config.nametag_title = tag["name"], tag["title"]
-        self._refresh_nametags()
-        self.schedule_save()
-
-    def _delete_nametag(self) -> None:
-        selection = self.tag_list.curselection()
-        if not selection:
-            return
-        del self.config.nametags[selection[0]]
-        if self.config.nametags:
-            tag = self.config.nametags[min(selection[0], len(self.config.nametags) - 1)]
-            self.config.nametag_name, self.config.nametag_title = tag["name"], tag.get("title", "")
-        else:
-            self._vars["nametag"].set(False)
-        self._refresh_nametags()
-        self.schedule_save()
-
-    # --- preview and dragging ------------------------------------------------------
-
-    def _scale(self) -> tuple[float, float]:
-        return self.config.output_width / PREVIEW_W, self.config.output_height / PREVIEW_H
-
-    def _hit(self, event) -> str | None:
-        if self.studio is None:
-            return None
-        sx, sy = self._scale()
-        x, y = event.x * sx, event.y * sy
-        for name in ("nametag", "logo"):
-            box = self.studio.pipeline.overlay_boxes.get(name)
-            if box and box[0] <= x <= box[0] + box[2] and box[1] <= y <= box[1] + box[3]:
-                return name
-        return None
-
-    def _on_motion(self, event) -> None:
-        if self._drag is None:
-            self._hover = self._hit(event)
-            self.canvas.configure(cursor="fleur" if self._hover else "")
-
-    def _on_press(self, event) -> None:
-        item = self._hit(event)
-        if item is None:
-            return
-        sx, sy = self._scale()
-        cx, cy = getattr(self.config, f"{item}_x"), getattr(self.config, f"{item}_y")
-        self._drag = {"item": item, "dx": event.x * sx / self.config.output_width - cx,
-                      "dy": event.y * sy / self.config.output_height - cy}
-
-    def _on_drag(self, event) -> None:
-        if self._drag is None:
-            return
-        sx, sy = self._scale()
-        item = self._drag["item"]
-        x = event.x * sx / self.config.output_width - self._drag["dx"]
-        y = event.y * sy / self.config.output_height - self._drag["dy"]
-        setattr(self.config, f"{item}_x", min(max(x, 0.0), 1.0))
-        setattr(self.config, f"{item}_y", min(max(y, 0.0), 1.0))
-
-    def _on_release(self, _event) -> None:
-        if self._drag is not None:
-            self._drag = None
-            self.schedule_save()
+    def _sync_buttons(self) -> None:
+        """The switches on the video show the settings, so redraw them after a change."""
+        if hasattr(self, "canvas"):
+            self._draw_video_controls()
 
     def _update_preview(self) -> None:
         studio = self.studio
         frame = studio.latest_output if studio is not None else None
+        x, y, w, h = self._view
         if frame is not None and frame is not self._last_frame:
             self._last_frame = frame
-            small = cv2.resize(frame, (PREVIEW_W, PREVIEW_H), interpolation=cv2.INTER_AREA)
+            small = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA)
             self._photo = ImageTk.PhotoImage(Image.fromarray(small))
             self.canvas.itemconfigure(self._image_id, image=self._photo)
             self.canvas.itemconfigure(self._text_id, state="hidden")
+        if self._pointer_on_video and self._off_boxes() != self._placeholders:
+            self._draw_video_controls()
         # Outline the logo or name tag under the mouse or being dragged.
         item = self._drag["item"] if self._drag else self._hover
         box = studio.pipeline.overlay_boxes.get(item) if (studio is not None and item) else None
         if box:
             sx, sy = self._scale()
-            x, y, w, h = box
-            self.canvas.coords(self._outline_id, x / sx, y / sy, (x + w) / sx, (y + h) / sy)
+            bx, by, bw, bh = box
+            self.canvas.coords(self._outline_id, x + bx / sx, y + by / sy, x + (bx + bw) / sx, y + (by + bh) / sy)
             self.canvas.itemconfigure(self._outline_id, state="normal")
+            self.canvas.tag_raise(self._outline_id)
         else:
             self.canvas.itemconfigure(self._outline_id, state="hidden")
-        self.root.after(40, self._update_preview)
+        self.root.after(33, self._update_preview)
 
     def _update_status(self) -> None:
-        studio = self.studio
+        if self._found_cameras is not None:
+            cameras, self._found_cameras = self._found_cameras, None
+            self._show_cameras(cameras)
         if self._start_error:
-            self.canvas.itemconfigure(self._text_id, text=self._start_error)
+            self.canvas.itemconfigure(self._text_id, text=self._start_error, state="normal")
+        studio = self.studio
         if studio is not None:
             s = studio.status
+            self.pause_button.set(enabled=studio.paused or (s.camera_ok and studio.latest_output is not None))
+            self._show_live_state()
             self.capture_label.configure(text=f"Empfangen: {s.camera_size}" if s.camera_ok else "Warte auf Kamerabild …")
-            text = (f"Ausgabe {s.output_fps:4.1f} Bilder/s   ·   Kamera {s.camera_fps:4.1f} Bilder/s   ·   "
-                    f"KI auf {'Grafikkarte' if studio.ai_on_gpu else 'CPU (langsamer)'}")
+            text = (f"Ausgabe {s.output_fps:.0f} Bilder/s  ·  "
+                    f"KI auf {studio.pipeline.matting.gpu.name if studio.ai_on_gpu else 'CPU (langsamer)'}")
+            if studio.virtual_cam is not None:
+                vcam = "Virtuelle Kamera aktiv: in Teams/Zoom „OBS Virtual Camera“ als Kamera auswählen."
+                text += "  ·  Virtuelle Kamera aktiv"
+            elif not self.config.virtual_camera:
+                vcam = "Virtuelle Kamera ist ausgeschaltet (virtual_camera in config.json)."
+                text += "  ·  Virtuelle Kamera aus"
+            else:
+                vcam = f"Virtuelle Kamera nicht verfügbar: {studio.virtual_cam_error or '–'}"
+                text += "  ·  Virtuelle Kamera nicht verfügbar"
+            self.vcam_label.configure(text=vcam)
             if s.message:
                 text += f"\n{s.message}"
             self.status.configure(text=text)
-            if studio.virtual_cam is not None:
-                self.vcam_label.configure(text="Virtuelle Kamera aktiv: in Teams/Zoom „OBS Virtual Camera“ "
-                                               "als Kamera auswählen.")
-            elif not self.config.virtual_camera:
-                self.vcam_label.configure(text="Virtuelle Kamera ist ausgeschaltet (virtual_camera in config.json).")
-            else:
-                self.vcam_label.configure(text=f"Virtuelle Kamera nicht verfügbar: {studio.virtual_cam_error or '–'}")
         self.root.after(500, self._update_status)
+
+    def _show_live_state(self) -> None:
+        s = self.studio.status
+        if self.studio.paused:
+            color, text = WARN, "Standbild"
+        elif s.camera_ok:
+            color, text = LIVE, f"Live · {s.camera_size} · {s.camera_fps:.0f} FPS"
+        else:
+            color, text = MUTED, "Warte auf Kamera"
+        self.live_dot.configure(fg=color)
+        self.live_text.configure(text=text)
 
     def close(self) -> None:
         if self._save_job is not None:

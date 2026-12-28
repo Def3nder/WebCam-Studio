@@ -14,6 +14,8 @@ _CORNERS = {
     "bottom-right": (0.85, 0.90),
 }
 
+FOLLOW_ROOM = 1.25  # starting zoom of a background picture that moves along
+
 
 @dataclass
 class Config:
@@ -29,7 +31,7 @@ class Config:
     virtual_camera: bool = True
 
     model_path: str = "models/rvm_mobilenetv3_fp32.onnx"
-    dml_device_id: int = 0
+    dml_device_id: int = 0  # graphics card for the AI; -1 = none, the processor computes
     matting_height: int = 360        # mask resolution (0 = full camera resolution)
     downsample_ratio: float = 0.5    # model-internal scale, relative to matting_height
 
@@ -38,11 +40,16 @@ class Config:
     blur_strength: int = 25
     background_image: str = ""       # the selected picture
     backgrounds: list[str] = field(default_factory=list)  # picture library to choose from
+    background_frames: dict = field(default_factory=dict)  # per picture: [zoom, x, y] chosen by hand
+    background_follow: bool = True  # the picture moves along with the camera crop
+
+    view_zoom: float = 1.0  # manual framing without auto-zoom: 1.0 = whole camera picture, 4.0 = closest
+    view_x: float = 0.5     # centre of the visible part, as a fraction of the camera picture
+    view_y: float = 0.5
 
     autozoom: bool = True
     autozoom_zoom: int = 40   # 0..100, more = tighter on the head
     autozoom_speed: int = 40  # 0..100, more = faster following
-    autozoom_background_image: bool = False  # also zoom the background picture (False = only the person)
 
     light: bool = True
     light_target: float = 0.5    # desired mean brightness of the person (0..1)
@@ -62,6 +69,14 @@ class Config:
     nametags: list[dict] = field(default_factory=list)  # name tag library: [{"name": ..., "title": ...}]
     nametag_x: float = 0.15      # centre of the name tag, as fractions of the output size
     nametag_y: float = 0.90
+    nametag_scale: float = 1.0   # size of the name tag (1.0 = standard)
+
+    def background_frame(self) -> tuple[float, float, float]:
+        """(zoom, centre x, centre y) chosen for the selected background picture."""
+        # A picture can only move if it is larger than what is shown, so one that follows starts a bit closer.
+        start = (FOLLOW_ROOM if self.background_follow else 1.0, 0.5, 0.5)
+        zoom, x, y = self.background_frames.get(self.background_image, start)
+        return float(zoom), float(x), float(y)
 
     def resolve(self, value: str) -> Path:
         path = Path(value)
@@ -129,6 +144,9 @@ def _upgrade(data: dict) -> None:
             data[f"{item}_x"], data[f"{item}_y"] = _CORNERS[corner]
     # The OpenCV preview window was replaced by the settings window.
     data.pop("preview", None)
+    # The background picture is zoomed on its own now; what remains of this option is that it moves along.
+    if "autozoom_background_image" in data:
+        data.setdefault("background_follow", data.pop("autozoom_background_image"))
 
 
 def _fill_libraries(config: Config) -> None:
@@ -138,7 +156,7 @@ def _fill_libraries(config: Config) -> None:
     if config.logo_image and config.logo_image not in config.logos:
         config.logos.append(config.logo_image)
     current = {"name": config.nametag_name, "title": config.nametag_title}
-    if current not in config.nametags:
+    if (config.nametag_name or config.nametag_title) and current not in config.nametags:
         config.nametags.append(current)
 
 

@@ -5,6 +5,8 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from .framing import manual_crop
+
 FONT_DIR = Path("C:/Windows/Fonts")
 
 
@@ -20,7 +22,7 @@ def blurred_background(frame_bgr: np.ndarray, alpha: np.ndarray, strength: int) 
 
     Normalized convolution: blur (frame * background-mask) and divide by the
     blurred mask, so the area behind the person is filled from its surroundings.
-    Works on a quarter-size image; returns full-size RGB float32.
+    Works on a quarter-size image; returns full-size RGB uint8.
     """
     h, w = frame_bgr.shape[:2]
     sw, sh = max(w // 4, 1), max(h // 4, 1)
@@ -32,7 +34,7 @@ def blurred_background(frame_bgr: np.ndarray, alpha: np.ndarray, strength: int) 
     # Where there is no background at all nearby, fall back to a plain blur.
     plain = cv2.GaussianBlur(small, (0, 0), sigma)
     blurred = np.where(den > 0.05, num / np.maximum(den, 1e-4), plain)
-    return cv2.resize(blurred, (w, h), interpolation=cv2.INTER_LINEAR)
+    return cv2.convertScaleAbs(cv2.resize(blurred, (w, h), interpolation=cv2.INTER_LINEAR), alpha=255.0)
 
 
 def soft_blur(image: np.ndarray, strength: int) -> np.ndarray:
@@ -44,35 +46,42 @@ def soft_blur(image: np.ndarray, strength: int) -> np.ndarray:
 
 
 class ImageBackground:
-    """Background picture, scaled to the requested size and optionally blurred.
+    """Background picture, cut to the chosen part, scaled to the requested size and optionally blurred.
 
     The picture is static, so the result is computed once and reused until the
-    file, size or blur strength changes.
+    file, size, framing or blur strength changes.
     """
 
     def __init__(self):
+        self._path: str | None = None
+        self._source: np.ndarray | None = None
         self._key: tuple | None = None
         self._image: np.ndarray | None = None
+        self.source_size: tuple[int, int] | None = None  # (width, height) of the loaded picture
 
-    def get(self, path: Path, width: int, height: int, blur: int = 0) -> np.ndarray | None:
-        key = (str(path), width, height, blur)
-        if self._key != key:
-            self._key, self._image = key, None
+    def get(self, path: Path, width: int, height: int, blur: int = 0, zoom: float = 1.0, cx: float = 0.5,
+            cy: float = 0.5, shift: tuple[float, float] = (0.0, 0.0)) -> np.ndarray | None:
+        """shift moves the chosen part, in widths and heights of that part, as far as the picture reaches."""
+        if self._path != str(path):
+            self._path, self._key = str(path), None
             bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
-            if bgr is not None:
-                image = cover_resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), width, height).astype(np.float32) / 255.0
-                self._image = soft_blur(image, blur) if blur > 0 else image
+            self._source = None if bgr is None else cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            self.source_size = None if bgr is None else (bgr.shape[1], bgr.shape[0])
+        if self._source is None:
+            return None
+        (W, H), aspect = self.source_size, width / height
+        _, _, w, h = manual_crop(W, H, aspect, zoom, cx, cy)
+        x, y, w, h = manual_crop(W, H, aspect, zoom, cx + shift[0] * w / W, cy + shift[1] * h / H)
+        x, y, w, h = int(round(x)), int(round(y)), int(round(w)), int(round(h))
+        key = (width, height, blur, x, y, w, h)  # whole pixels: a resting picture is computed only once
+        if self._key != key:
+            part = self._source[y:y + h, x:x + w]
+            shrinking = part.shape[1] > width
+            image = cv2.resize(part, (width, height), interpolation=cv2.INTER_AREA if shrinking else cv2.INTER_LINEAR)
+            if blur > 0:
+                image = soft_blur(image, blur)
+            self._key, self._image = key, image
         return self._image
-
-
-def cover_resize(image: np.ndarray, width: int, height: int) -> np.ndarray:
-    """Scale to fill width x height and crop the overflow centrally."""
-    h, w = image.shape[:2]
-    scale = max(width / w, height / h)
-    nw, nh = int(round(w * scale)), int(round(h * scale))
-    resized = cv2.resize(image, (nw, nh), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
-    x, y = (nw - width) // 2, (nh - height) // 2
-    return resized[y:y + height, x:x + width]
 
 
 def composite(foreground: np.ndarray, background: np.ndarray, alpha: np.ndarray) -> np.ndarray:
@@ -90,9 +99,9 @@ class LightEnhancer:
 
     def update(self, frame_bgr: np.ndarray, alpha: np.ndarray, target: float, strength: float) -> None:
         """Meter the whole person even when only a crop will be rendered."""
-        person = alpha[::8, ::8] > 0.5
+        small_fg = to_rgb_float(frame_bgr[::8, ::8])
+        person = cv2.resize(alpha, (small_fg.shape[1], small_fg.shape[0]), interpolation=cv2.INTER_LINEAR) > 0.5
         if person.sum() > 50:
-            small_fg = to_rgb_float(frame_bgr[::8, ::8])
             luma = small_fg[..., 0] * 0.299 + small_fg[..., 1] * 0.587 + small_fg[..., 2] * 0.114
             mean = float(np.clip(luma[person].mean(), 0.02, 0.98))
             wanted = np.log(np.clip(target, 0.05, 0.95)) / np.log(mean)
@@ -101,27 +110,30 @@ class LightEnhancer:
             self.gamma += (wanted - self.gamma) * 0.05  # slow, flicker-free adaptation
 
     def apply(self, frame_bgr: np.ndarray) -> np.ndarray:
+        """The frame as brightened RGB uint8."""
+        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
         if abs(self.gamma - 1.0) < 0.01:
-            return to_rgb_float(frame_bgr)
+            return rgb
         # The camera has only 256 possible channel values. Apply gamma once per value.
         levels = np.arange(256, dtype=np.float32) * np.float32(1.0 / 255.0)
-        table = cv2.pow(levels, self.gamma)
-        return cv2.LUT(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB), table)
+        table = np.rint(cv2.pow(levels, self.gamma).ravel() * 255.0).astype(np.uint8)
+        return cv2.LUT(rgb, table)
 
 
 # --- overlays ---------------------------------------------------------------
 
 def blend_rgba(dst: np.ndarray, rgba: np.ndarray, x: int, y: int, opacity: float = 1.0) -> None:
-    """Alpha-blend an RGBA uint8 image onto a float32 RGB image in place."""
+    """Alpha-blend an RGBA uint8 image onto an RGB uint8 image in place."""
     h, w = rgba.shape[:2]
     H, W = dst.shape[:2]
     x0, y0, x1, y1 = max(x, 0), max(y, 0), min(x + w, W), min(y + h, H)
     if x0 >= x1 or y0 >= y1:
         return
-    patch = rgba[y0 - y:y1 - y, x0 - x:x1 - x].astype(np.float32) / 255.0
-    a = patch[..., 3:4] * opacity
-    region = dst[y0:y1, x0:x1]
-    region += a * (patch[..., :3] - region)
+    patch = rgba[y0 - y:y1 - y, x0 - x:x1 - x].astype(np.float32)
+    a = patch[..., 3:4] * (opacity / 255.0)
+    mixed = dst[y0:y1, x0:x1].astype(np.float32)
+    mixed += a * (patch[..., :3] - mixed)
+    dst[y0:y1, x0:x1] = (mixed + 0.5).astype(np.uint8)
 
 
 def place(cx: float, cy: float, w: int, h: int, W: int, H: int) -> tuple[int, int]:

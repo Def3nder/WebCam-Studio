@@ -9,6 +9,7 @@ import numpy as np
 from .cameras import list_camera_names, open_camera
 from .config import PROJECT_DIR, Config, load_config
 from .engine import Pipeline, Studio
+from .gpus import CPU, gpu_choices
 from .matting import Matting
 
 
@@ -83,20 +84,21 @@ def benchmark(config: Config) -> None:
     height = config.matting_height or config.camera_height
     width = int(round(config.camera_width * height / config.camera_height))
     frame = np.random.randint(0, 256, (height, width, 3), dtype=np.uint8)
-    for device in range(3):
+    for gpu in gpu_choices(config.dml_device_id):
+        label = f"dml_device_id {gpu.device_id} ({gpu.name})"
         try:
-            m = Matting(config.resolve(config.model_path), device, config.downsample_ratio)
+            m = Matting(config.resolve(config.model_path), gpu.device_id, config.downsample_ratio)
             m(frame)  # warm-up
             t = time.perf_counter()
             for _ in range(20):
                 m(frame)
             ms = (time.perf_counter() - t) / 20 * 1000
-            if m.provider != "DmlExecutionProvider":
-                print(f"  dml_device_id {device}: keine Grafikkarte (nur CPU: {ms:.1f} ms pro Bild)")
-                break
-            print(f"  dml_device_id {device}: {ms:6.1f} ms pro Bild (Grafikkarte)")
+            if gpu != CPU and m.provider != "DmlExecutionProvider":
+                print(f"  {label}: nicht nutzbar (auf dem Prozessor: {ms:.1f} ms pro Bild)")
+                continue
+            print(f"  {label}: {ms:6.1f} ms pro Bild")
         except Exception as error:  # noqa: BLE001 - report every device outcome
-            print(f"  dml_device_id {device}: nicht verfügbar ({type(error).__name__})")
+            print(f"  {label}: nicht verfügbar ({type(error).__name__})")
 
 
 def process_image(config: Config, src: Path, dst: Path) -> None:

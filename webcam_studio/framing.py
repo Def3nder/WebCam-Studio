@@ -38,6 +38,20 @@ def window_for_speed(speed: int) -> int:
     return max(1, int(round(2 + (100 - speed) ** 1.5 / 10)))  # 100 -> 2, 40 -> ~48, 0 -> 102
 
 
+MAX_VIEW_ZOOM = 4.0
+
+
+def manual_crop(W: int, H: int, out_aspect: float, zoom: float, cx: float, cy: float) -> tuple[float, ...]:
+    """The part (x, y, w, h) of a W×H frame chosen by hand: `zoom` times closer, centred at the fractions
+    (cx, cy) as far as the frame allows. Keeps the output aspect ratio."""
+    base_w = min(float(W), H * out_aspect)
+    zoom = float(np.clip(zoom, 1.0, MAX_VIEW_ZOOM))
+    w, h = base_w / zoom, base_w / out_aspect / zoom
+    x = float(np.clip(cx * W - w / 2, 0.0, W - w))
+    y = float(np.clip(cy * H - h / 2, 0.0, H - h))
+    return x, y, w, h
+
+
 class AutoZoom:
     def __init__(self):
         self.target: np.ndarray | None = None
@@ -46,6 +60,11 @@ class AutoZoom:
     def reset(self) -> None:
         self.target = None
         self.history.clear()
+
+    def start_at(self, crop, speed: int) -> None:
+        """Glide from this crop to the person instead of jumping there."""
+        self.target = np.array(crop, dtype=np.float64)
+        self.history = deque([self.target] * window_for_speed(speed))
 
     def target_crop(self, box, W: int, H: int, out_aspect: float, zoom: int) -> np.ndarray:
         x0, y0, x1, y1 = box
