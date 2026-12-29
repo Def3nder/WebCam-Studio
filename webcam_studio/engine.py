@@ -136,30 +136,16 @@ class Pipeline:
             picture = self.background_image.get(c.resolve(c.background_image), out_w, out_h, blur=blur, zoom=zoom,
                                                 cx=cx, cy=cy, shift=self.follow if c.background_follow else (0, 0))
 
+        # Everything is put together at output size (mask and blur come from small images), so no pixel is
+        # computed that does not end up in the picture.
+        shown = self._to_output(frame_bgr, view, out_size)
+        image = self._colors(shown)
+        if picture is None and blur:  # the real room belongs to the camera image and zooms with it
+            picture = self._small_to_output(blurred_background(frame_bgr, small_alpha, blur), (W, H), view, out_size)
+        elif picture is None and c.light:  # only the person is brightened, not the room
+            picture = cv2.cvtColor(shown, cv2.COLOR_BGR2RGB)
         if picture is not None:
-            # Zoom only the person. Person and mask go straight to output size (the mask from its own
-            # small size), so no pixel is computed that does not end up in the picture.
-            person = self._colors(self._to_output(frame_bgr, view, out_size))
-            image = composite(person, picture, self._mask_to_output(small_alpha, (W, H), view, out_size))
-        else:
-            # The real room belongs to the camera image: put it together in camera pixels, then zoom.
-            mixed = bool(blur) or c.light  # the room behind differs from the brightened person
-            alpha = cv2.resize(small_alpha, (W, H), interpolation=cv2.INTER_LINEAR) if mixed else None
-            if view is not None and not blur:
-                # Keep a pixel of padding for bilinear sampling. Camera blur needs the full scene.
-                left, top = max(0, int(x) - 1), max(0, int(y) - 1)
-                right, bottom = int(np.ceil(x + w)) + 1, int(np.ceil(y + h)) + 1
-                part = np.s_[top:bottom, left:right]
-                frame_bgr = frame_bgr[part]
-                alpha = None if alpha is None else alpha[part]
-                # Translate the crop origin without rounding the sub-pixel zoom position.
-                view[:, 2] += view[:, :2] @ np.array([left, top], dtype=np.float32)
-            image = self._colors(frame_bgr)
-            if mixed:
-                background = (blurred_background(frame_bgr, alpha, blur) if blur
-                              else cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
-                image = composite(image, background, alpha)
-            image = self._to_output(image, view, out_size)
+            image = composite(image, picture, self._small_to_output(small_alpha, (W, H), view, out_size))
 
         image = np.ascontiguousarray(image)
         # Boxes are also kept for a switched-off logo or name tag: the window shows a placeholder there.
@@ -189,14 +175,14 @@ class Pipeline:
         return self.light.apply(frame_bgr) if self.config.light else cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
 
     @staticmethod
-    def _mask_to_output(alpha: np.ndarray, frame_size: tuple[int, int], view: np.ndarray | None,
-                        out_size: tuple[int, int]) -> np.ndarray:
-        """The small person mask laid over the same output pixels as the camera image."""
+    def _small_to_output(small: np.ndarray, frame_size: tuple[int, int], view: np.ndarray | None,
+                         out_size: tuple[int, int]) -> np.ndarray:
+        """A reduced version of the camera image (mask, blurred room) laid over the same output pixels."""
         if view is None:
-            return cv2.resize(alpha, out_size, interpolation=cv2.INTER_LINEAR)
-        sx, sy = frame_size[0] / alpha.shape[1], frame_size[1] / alpha.shape[0]
+            return cv2.resize(small, out_size, interpolation=cv2.INTER_LINEAR)
+        sx, sy = frame_size[0] / small.shape[1], frame_size[1] / small.shape[0]
         to_frame = np.array([[sx, 0, 0.5 * sx - 0.5], [0, sy, 0.5 * sy - 0.5], [0, 0, 1]], dtype=np.float32)
-        return cv2.warpAffine(alpha, view @ to_frame, out_size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        return cv2.warpAffine(small, view @ to_frame, out_size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
     @staticmethod
     def _to_output(image: np.ndarray, view: np.ndarray | None, out_size: tuple[int, int]) -> np.ndarray:

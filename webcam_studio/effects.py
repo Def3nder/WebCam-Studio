@@ -18,23 +18,26 @@ def to_rgb_float(frame_bgr: np.ndarray) -> np.ndarray:
 
 
 def blurred_background(frame_bgr: np.ndarray, alpha: np.ndarray, strength: int) -> np.ndarray:
-    """Blur the scene without letting the person bleed into it.
+    """The scene blurred without letting the person bleed into it, as a small RGB uint8 image.
 
-    Normalized convolution: blur (frame * background-mask) and divide by the
-    blurred mask, so the area behind the person is filled from its surroundings.
-    Works on a quarter-size image; returns full-size RGB uint8.
+    Normalized convolution: blur (frame * background-mask) and divide by the blurred mask, so the
+    area behind the person is filled from its surroundings. A blurred picture has no fine detail, so
+    an eighth (weak blur: a quarter) of the size is enough; the caller enlarges it once, to the output.
+    The mask may have any size.
     """
     h, w = frame_bgr.shape[:2]
-    sw, sh = max(w // 4, 1), max(h // 4, 1)
-    small = to_rgb_float(cv2.resize(frame_bgr, (sw, sh), interpolation=cv2.INTER_AREA))
-    mask = cv2.resize(1.0 - alpha, (sw, sh), interpolation=cv2.INTER_AREA)
-    sigma = max(strength, 1) / 4.0
-    num = cv2.GaussianBlur(small * mask[..., None], (0, 0), sigma)
-    den = cv2.GaussianBlur(mask, (0, 0), sigma)[..., None]
-    # Where there is no background at all nearby, fall back to a plain blur.
-    plain = cv2.GaussianBlur(small, (0, 0), sigma)
-    blurred = np.where(den > 0.05, num / np.maximum(den, 1e-4), plain)
-    return cv2.convertScaleAbs(cv2.resize(blurred, (w, h), interpolation=cv2.INTER_LINEAR), alpha=255.0)
+    shrink = 8 if strength >= 12 else 4
+    size = max(w // shrink, 1), max(h // shrink, 1)
+    sigma = max(strength, 1) / shrink
+    small = cv2.cvtColor(cv2.resize(frame_bgr, size, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+    room = 1.0 - cv2.resize(alpha, size, interpolation=cv2.INTER_AREA)
+    num = cv2.GaussianBlur(cv2.multiply(small, cv2.merge([room] * 3), dtype=cv2.CV_32F), (0, 0), sigma)
+    den = cv2.GaussianBlur(room, (0, 0), sigma)
+    blurred = cv2.convertScaleAbs(cv2.divide(num, cv2.merge([den] * 3)))
+    # Deep inside the person there is no background nearby; a plain average keeps those pixels sane.
+    reach = 2 * int(np.ceil(2 * sigma)) + 1
+    cv2.copyTo(cv2.blur(small, (reach, reach)), cv2.compare(den, 0.05, cv2.CMP_LE), blurred)
+    return blurred
 
 
 def soft_blur(image: np.ndarray, strength: int) -> np.ndarray:
