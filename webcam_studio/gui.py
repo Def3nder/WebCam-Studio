@@ -15,6 +15,7 @@ from .config import Config, save_config
 from .engine import Studio
 from .framing import MAX_VIEW_ZOOM, manual_crop
 from .gpus import gpu_choices, select_gpu
+from .models import of_size, size_label, sizes, smdnn_models
 from .studio_theme import ACCENT, BG, CARD, LIVE, MUTED, PANEL, TEXT, WARN, font, photo, px, setup
 from .widgets import Button, CardList, CircleButton, ScrollArea, Segment, TileGrid, entry, slider_row, switch_row
 
@@ -26,6 +27,7 @@ OUTPUT_SIZES = [(640, 360), *SIZES]
 PANEL_WIDTH = 384
 CTRL = 0x0004  # modifier bit in Tk mouse events
 ZOOM_STEP = 10  # one press of + or - on the zoom slider
+ROOM_COUNTDOWN = 10  # seconds to leave the picture before the empty room is photographed
 ADJUST_PREVIEW = 1.2  # seconds the whole picked area stays visible after adjusting it
 # overlay: (setting that holds its size, step per wheel notch, smallest, largest)
 SIZES_BY_OVERLAY = {"logo": ("logo_width", 0.01, 0.03, 0.4), "nametag": ("nametag_scale", 0.05, 0.5, 2.5)}
@@ -45,6 +47,9 @@ class StudioWindow:
         self._drag: dict | None = None
         self._hover: str | None = None
         self._placeholders: tuple = ()
+        self._room_shown: tuple | None = None  # what the room section currently shows
+        self._room_photo = None
+        self._countdown: tuple | None = None  # what is written on the video while the room is photographed
         self._last_frame = None
         self._photo = None
         self._view = (0, 0, 640, 360)  # position and size of the video inside the preview canvas
@@ -576,6 +581,8 @@ class StudioWindow:
                 page.pack_forget()
         for name, button in self._nav.items():
             button.set(active=name == key)
+        if key == "camera" and self.studio is not None:
+            self._model_changed()  # files may have been added or removed meanwhile
 
     @staticmethod
     def _heading(parent, text: str, top: int = 16) -> None:
@@ -821,6 +828,7 @@ class StudioWindow:
             fill="x", pady=(px(20), 0))
 
     def _mirror_changed(self) -> None:
+        self._room_shown = None  # its little picture is shown the way you see yourself
         self.config.view_x = round(1.0 - self.config.view_x, 4)  # keep showing the same part of the room
         self._reset_motion()
         self._draw_video_controls()
@@ -855,6 +863,7 @@ class StudioWindow:
         self.vcam_label = self._hint(page, "")
 
         self._heading(page, "KI-Berechnung", 20)
+        self._model_section(page)
         gpus = gpu_choices(self.config.dml_device_id)
         device = ttk.Combobox(page, values=[gpu.name for gpu in gpus], state="readonly", font=font(13))
         device.current(gpus.index(select_gpu(self.config.dml_device_id)))
@@ -862,6 +871,138 @@ class StudioWindow:
         device.pack(fill="x")
         self._hint(page, "Ohne Grafikkarte ist die KI deutlich langsamer. Wie schnell jede Wahl ist, zeigt der "
                          "Befehl python -m webcam_studio --benchmark")
+
+    def _model_section(self, page) -> None:
+        """Choice of the AI model. Only what the files in models/smdnn offer is shown (see _update_models)."""
+        self.model_box = tk.Frame(page, bg=PANEL)
+        self.model_box.pack(fill="x")
+        self.model_choice = Segment(self.model_box, [("rvm", "RVM"), ("smdnn", "SMDNN")], self._select_model)
+        self.size_label = tk.Label(self.model_box, text="Größe", bg=PANEL, fg=MUTED, font=font(12), anchor="w")
+        self.size_choice = Segment(self.model_box, [("", "")], self._select_size)
+        self.chair_row = switch_row(self.model_box, "Stuhl entfernen",
+                                    self._setting(bool, "smdnn_remove_chair", then=self._model_changed))
+        self.room_row = switch_row(self.model_box, "Raumabgleich",
+                                   self._setting(bool, "smdnn_room", then=self._model_changed))
+        self._room_section(self.model_box)
+        self._update_models()
+
+    def _update_models(self) -> None:
+        """Look into the folder and offer what is there."""
+        c = self.config
+        models = smdnn_models(c)
+        smdnn = bool(models) and c.model == "smdnn"
+        variants = of_size(c, models) if smdnn else []
+        self._room_offered = len({m.uses_room for m in variants}) == 2
+        for widget in self.model_box.winfo_children():
+            widget.pack_forget()
+        self.model_box.configure(height=1)  # an empty frame would keep its last height
+        if models:
+            self.model_choice.show([("rvm", "RVM"), ("smdnn", "SMDNN")], "smdnn" if smdnn else "rvm")
+            self.model_choice.pack(fill="x", pady=(0, px(10)))
+        if smdnn and len(sizes(models)) > 1:
+            self.size_choice.show([(s, size_label(s)) for s in sizes(models)], variants[0].size)
+            self.size_label.pack(fill="x", pady=(0, px(2)))
+            self.size_choice.pack(fill="x", pady=(0, px(12)))
+        if len({m.removes_chair for m in variants}) == 2:
+            self.chair_row.pack(fill="x", pady=(0, px(10)))
+        if self._room_offered:
+            self.room_row.pack(fill="x", pady=(0, px(12)))
+        self._room_shown = None
+        if self.studio is not None:
+            self._update_room()
+
+    def _select_model(self, key: str) -> None:
+        self.config.model = key
+        self._model_changed()
+
+    def _select_size(self, key: str) -> None:
+        self.config.smdnn_size = key
+        self._model_changed()
+
+    def _model_changed(self) -> None:
+        self._update_models()
+        self._load_model()
+
+    def _room_section(self, page) -> None:
+        """Only shown while "Raumabgleich" is switched on."""
+        self.room_box = tk.Frame(page, bg=PANEL)
+        self.room_picture = tk.Label(self.room_box, bg=PANEL)
+        self.room_button = Button(self.room_box, "Raumbild aufnehmen", self._photograph_room, "video", bg=PANEL,
+                                  stretch=True)
+        self.room_button.pack(fill="x")
+        self.room_remove = Button(self.room_box, "Raumbild löschen", self._remove_room, bg=PANEL, stretch=True)
+        self.room_hint = self._hint(self.room_box, "")
+
+    def _photograph_room(self) -> None:
+        studio = self.studio
+        if studio is None:
+            return
+        if studio.room_seconds is not None:
+            studio.cancel_room()
+        else:
+            if studio.paused:
+                self._toggle_pause()  # the still picture cannot show the empty room
+            studio.start_room(ROOM_COUNTDOWN)
+        self._update_room()
+
+    def _remove_room(self) -> None:
+        if self.studio is not None:
+            self.studio.pipeline.set_room(None)
+            self.studio.room_message = ""
+            self._update_room()
+            self._load_model()  # back to the variant without a room
+
+    def _update_room(self) -> None:
+        studio = self.studio
+        uses, room = self._room_offered and self.config.smdnn_room, studio.pipeline.room
+        busy = studio.room_seconds is not None
+        shown = (uses, busy, id(room) if room is not None else None, studio.room_message)
+        if shown == self._room_shown:
+            return
+        if self._room_shown and self._room_shown[1] and not busy and studio.room_message:
+            self.root.bell()  # you are out of the picture and may not see the window
+        self._room_shown = shown
+        if not uses:
+            self.room_box.pack_forget()
+            return
+        self.room_box.pack(fill="x", pady=(0, px(12)), after=self.room_row)
+        self.room_button.set(text="Abbrechen" if busy else "Raumbild neu aufnehmen" if room is not None
+                             else "Raumbild aufnehmen")
+        self.room_picture.pack_forget()
+        self.room_remove.pack_forget()
+        if room is not None:
+            width = px(PANEL_WIDTH - 44)
+            small = cv2.resize(room, (width, round(width * room.shape[0] / room.shape[1])), interpolation=cv2.INTER_AREA)
+            if self.config.mirror:
+                small = cv2.flip(small, 1)
+            self._room_photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB)))
+            self.room_picture.configure(image=self._room_photo)
+            self.room_picture.pack(fill="x", pady=(0, px(8)), before=self.room_button)
+            self.room_remove.pack(fill="x", pady=(px(8), 0), after=self.room_button)
+        self.room_hint.configure(text=studio.room_message or (
+            "Stimmt der Raum nicht mehr, zum Beispiel nach dem Umstellen der Kamera, nimm das Bild neu auf."
+            if room is not None else
+            f"Für den Abgleich fehlt noch ein Bild deines leeren Raums. Bis dahin arbeitet das Modell ohne ihn. Nach "
+            f"dem Klick hast du {ROOM_COUNTDOWN} Sekunden, um aus dem Bild zu gehen."))
+
+    def _draw_countdown(self) -> None:
+        """Large on the video, readable from a distance."""
+        left = self.studio.room_seconds if self.studio is not None else None
+        text = None if left is None else "Bitte draußen bleiben …" if left == 0 else f"{int(left) + 1}"
+        if (text, self._view) == self._countdown:
+            return
+        self._countdown = (text, self._view)
+        self.canvas.delete("countdown")
+        if text is None:
+            return
+        x, y, w, h = self._view
+        middle, bw, bh = (x + w // 2, y + h // 2), min(px(420), w), min(px(190), h)
+        self.canvas.create_image(*middle, tags="countdown", image=photo("rounded", bw, bh, px(18), "#10131ad0"))
+        self.canvas.create_text(middle[0], middle[1] - (bh // 7 if left else 0), text=text, fill=TEXT, tags="countdown",
+                                font=font(80 if left else 22, True))
+        if left:
+            self.canvas.create_text(middle[0], middle[1] + bh // 3, fill=TEXT, font=font(16), tags="countdown",
+                                    text="Bitte aus dem Bild gehen")
 
     def _menu(self, page, label: str, sizes: list[tuple[int, int]], target: str) -> ttk.Combobox:
         width, height = f"{target}_width", f"{target}_height"
@@ -961,9 +1102,12 @@ class StudioWindow:
 
     def _select_device(self, device: int) -> None:
         self.config.dml_device_id = device
+        self._load_model()
+
+    def _load_model(self) -> None:
         self.schedule_save()
         if self.studio is not None:
-            threading.Thread(target=self.studio.pipeline.set_device, args=(device,), daemon=True).start()
+            threading.Thread(target=self.studio.pipeline.load_model, daemon=True).start()
 
     def _add_files(self, library: list[str], title: str) -> list[str]:
         chosen = filedialog.askopenfilenames(parent=self.root, title=title, filetypes=IMAGE_TYPES)
@@ -996,6 +1140,7 @@ class StudioWindow:
             self._photo = ImageTk.PhotoImage(Image.fromarray(small))
             self.canvas.itemconfigure(self._image_id, image=self._photo)
             self.canvas.itemconfigure(self._text_id, state="hidden")
+        self._draw_countdown()
         if self._pointer_on_video and self._off_boxes() != self._placeholders:
             self._draw_video_controls()
         # Outline the logo or name tag under the mouse or being dragged.
@@ -1022,6 +1167,7 @@ class StudioWindow:
             s = studio.status
             self.pause_button.set(enabled=studio.paused or (s.camera_ok and studio.latest_output is not None))
             self._show_live_state()
+            self._update_room()
             self.capture_label.configure(text=f"Empfangen: {s.camera_size}" if s.camera_ok else "Warte auf Kamerabild …")
             text = (f"Ausgabe {s.output_fps:.0f} Bilder/s  ·  "
                     f"KI auf {studio.pipeline.matting.gpu.name if studio.ai_on_gpu else 'CPU (langsamer)'}")
@@ -1035,8 +1181,9 @@ class StudioWindow:
                 vcam = f"Virtuelle Kamera nicht verfügbar: {studio.virtual_cam_error or '–'}"
                 text += "  ·  Virtuelle Kamera nicht verfügbar"
             self.vcam_label.configure(text=vcam)
-            if s.message:
-                text += f"\n{s.message}"
+            for message in (s.message, studio.pipeline.model_error):
+                if message:
+                    text += f"\n{message}"
             self.status.configure(text=text)
         self.root.after(500, self._update_status)
 

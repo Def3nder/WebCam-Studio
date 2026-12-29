@@ -8,10 +8,14 @@ import cv2
 import numpy as np
 
 from .cameras import FrameGrabber
-from .config import Config
+from .config import PROJECT_DIR, Config
 from .effects import ImageBackground, LightEnhancer, Logo, NameTag, blend_rgba, blurred_background, composite, place
-from .framing import AutoZoom, manual_crop
-from .matting import Matting
+from .framing import AutoZoom, manual_crop, person_box
+from .matting import load_matting
+from .models import Model, active_model
+
+ROOM_FILE = PROJECT_DIR / "raumbild.png"  # not in config.json: it belongs to this computer's camera
+ROOM_FRAMES = 20  # averaged for the picture of the empty room, against camera noise
 
 
 class Pipeline:
@@ -20,7 +24,13 @@ class Pipeline:
 
     def __init__(self, config: Config):
         self.config = config
-        self.matting = Matting(config.resolve(config.model_path), config.dml_device_id, config.downsample_ratio)
+        self.room: np.ndarray | None = None  # the empty room, unmirrored, for models that compare with it
+        self._room_used: tuple | None = None  # what the model was last given
+        self._loading = threading.Lock()
+        self._loaded: tuple | None = None  # the running model and graphics card
+        self.model_error = ""
+        self.load_room()
+        self.load_model()
         self.light = LightEnhancer()
         self.zoom = AutoZoom()
         self.background_image = ImageBackground()
@@ -38,9 +48,46 @@ class Pipeline:
         # How far the camera crop (automatic or by hand) moved the person, in output widths and heights.
         self.follow = (0.0, 0.0)
 
-    def set_device(self, device_id: int) -> None:
-        """Run the AI on another graphics adapter (replaces the model session)."""
-        self.matting = Matting(self.config.resolve(self.config.model_path), device_id, self.config.downsample_ratio)
+    def load_model(self) -> None:
+        """Run the model for the current settings, files and room picture on the chosen graphics card.
+        Does nothing if it is already running, so it can be called after any change."""
+        c = self.config
+        with self._loading:  # one after the other, so that the last choice wins
+            model = active_model(c, self.room is not None)
+            if (model, c.dml_device_id) == self._loaded:
+                return
+            error = ""
+            try:
+                matting = load_matting(model.path, c.dml_device_id, c.downsample_ratio)
+            except Exception as problem:  # noqa: BLE001 - an unusable optional file must not stop the program
+                error = f"{model.path.name} ist nicht nutzbar: {problem}"
+                if self._loaded is not None:
+                    self.model_error = error
+                    return  # keep the model that is running
+                model = Model(c.resolve(type(c).model_path))
+                matting = load_matting(model.path, c.dml_device_id, c.downsample_ratio)
+            matting.uses_room = matting.uses_room and model.uses_room
+            self.matting, self._loaded, self.model_error = matting, (model, c.dml_device_id), error
+
+    def load_room(self) -> None:
+        self.room = None
+        if ROOM_FILE.is_file():
+            self.room = cv2.imdecode(np.fromfile(ROOM_FILE, np.uint8), cv2.IMREAD_COLOR)
+
+    def set_room(self, room_bgr: np.ndarray | None) -> None:
+        """Store or remove the picture of the empty room."""
+        if room_bgr is None:
+            ROOM_FILE.unlink(missing_ok=True)
+        else:
+            cv2.imencode(".png", room_bgr)[1].tofile(ROOM_FILE)
+        self.room = room_bgr
+
+    def _give_room(self, matting) -> None:
+        room, mirror = self.room, self.config.mirror
+        used = (matting, room, mirror)
+        if self._room_used is None or any(a is not b for a, b in zip(used, self._room_used)):
+            matting.set_room(cv2.flip(room, 1) if room is not None and mirror else room)
+            self._room_used = used
 
     def reset_motion(self) -> None:
         """Forget the model's memory of earlier frames and the zoom position (after a camera or mirror change)."""
@@ -75,18 +122,26 @@ class Pipeline:
         return cv2.flip(frame_bgr, 1) if self.config.mirror else frame_bgr
 
     def matte(self, frame_bgr: np.ndarray) -> np.ndarray:
-        """Person mask at the reduced matting resolution (like VCam, which matts at 180-360 px height)."""
+        """Person mask at the reduced matting resolution (the model's own size, if it has a fixed one)."""
         H, W = frame_bgr.shape[:2]
+        matting = self.matting  # may be replaced by load_model at any time
+        if matting.uses_room:
+            self._give_room(matting)
         mh = self.config.matting_height
-        if 0 < mh < H:
+        if matting.input_size:
+            mw, mh = matting.input_size
+        elif 0 < mh < H:
             mw = max(2, int(round(W * mh / H / 2)) * 2)
+        else:
+            mw, mh = W, H
+        if (mw, mh) != (W, H):
             # Halve first, then fit: area-averaging straight to an odd ratio is several times slower when
             # this thread has to share OpenCV's cores with the rendering, and the result looks the same.
             while frame_bgr.shape[0] >= 2 * mh:
                 frame_bgr = cv2.resize(frame_bgr, (frame_bgr.shape[1] // 2, frame_bgr.shape[0] // 2),
                                        interpolation=cv2.INTER_AREA)
             frame_bgr = cv2.resize(frame_bgr, (mw, mh), interpolation=cv2.INTER_LINEAR)
-        return self.matting(frame_bgr)
+        return matting(frame_bgr)
 
     def render(self, frame_bgr: np.ndarray, small_alpha: np.ndarray, hold: bool = False) -> np.ndarray:
         """Return the finished output frame as RGB uint8. The person itself stays at full camera resolution.
@@ -222,6 +277,10 @@ class Studio:
         self.virtual_cam_error = ""
         self.paused = False  # True: the last picture stays on screen and in the virtual camera
         self._virtual_format: tuple[int, int, float] | None = None
+        self.room_message = ""  # outcome of the last attempt to photograph the empty room
+        self._room_due: float | None = None  # when to start, while an attempt is running
+        self._room_sum: np.ndarray | None = None
+        self._room_count = 0
         self._camera_lock = threading.Lock()
         self._grabber: FrameGrabber | None = None
         self._matted: queue.Queue = queue.Queue(maxsize=1)
@@ -312,6 +371,7 @@ class Studio:
                 self.status.message = grabber.message or "Die Kamera liefert keine Bilder."
                 continue
             seq, frame = got
+            self._photograph_room(frame)
             if not self.status.camera_ok:
                 self.status.camera_size = f"{frame.shape[1]} × {frame.shape[0]}"
             self.status.camera_ok, self.status.message = True, ""
@@ -327,6 +387,51 @@ class Studio:
                 self._matted.put(result, timeout=1.0)
             except queue.Full:
                 pass  # renderer is behind: drop this frame instead of adding delay
+
+    # --- picture of the empty room -------------------------------------------
+
+    def start_room(self, seconds: float) -> None:
+        """Photograph the empty room after a countdown (the next camera frames are averaged)."""
+        self.room_message, self._room_sum, self._room_count = "", None, 0
+        self._room_due = time.monotonic() + seconds
+
+    def cancel_room(self) -> None:
+        self._room_due = None
+
+    @property
+    def room_seconds(self) -> float | None:
+        """Time left until the picture is taken, 0 while taking it, None if nothing is planned."""
+        due = self._room_due
+        return None if due is None else max(due - time.monotonic(), 0.0)
+
+    def _photograph_room(self, frame: np.ndarray) -> None:
+        """Called by the matting thread with every camera frame."""
+        if self.room_seconds != 0.0:
+            return
+        if self._room_sum is None or self._room_sum.shape != frame.shape:
+            self._room_sum, self._room_count = np.zeros(frame.shape, np.float32), 0
+        cv2.accumulate(frame, self._room_sum)
+        self._room_count += 1
+        if self._room_count < ROOM_FRAMES:
+            return
+        room = cv2.convertScaleAbs(self._room_sum, alpha=1.0 / self._room_count)
+        pipeline = self.pipeline
+        before, pipeline.room = pipeline.room, None  # look for a person without comparing to an older picture
+        pipeline.matting.reset()
+        try:
+            occupied = person_box(pipeline.matte(pipeline.prepare(room))) is not None
+        finally:
+            pipeline.room = before
+            pipeline.matting.reset()
+        try:
+            pipeline.set_room(room)
+            pipeline.load_model()  # now the variant that compares with the room can take over
+            # Only a hint: some models also see people in an empty room.
+            self.room_message = ("Vielleicht war noch jemand im Bild. Zeigt das Bild den leeren Raum, ist alles in Ordnung."
+                                 if occupied else "Raumbild aufgenommen.")
+        except OSError as error:
+            self.room_message = f"Raumbild konnte nicht gespeichert werden: {error}"
+        self._room_due = None
 
     def _render_loop(self) -> None:
         frames, started, camera_mark = 0, time.perf_counter(), 0

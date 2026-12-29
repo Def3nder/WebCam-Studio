@@ -213,6 +213,11 @@ class Segment(tk.Canvas):
         self._draw()
         self._command(key)
 
+    def show(self, options: list[tuple[str, str]], selected: str) -> None:
+        """Change what is offered and selected without running the command."""
+        self._choices, self.selected = options, selected
+        self._draw()
+
     def _draw(self) -> None:
         width, height = self.winfo_width(), px(36)
         if width <= 1:

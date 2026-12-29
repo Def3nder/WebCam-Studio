@@ -12,3 +12,17 @@ Herunterladen:
 ```powershell
 Invoke-WebRequest https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx -OutFile E:\Code\webcam-studio\models\rvm_mobilenetv3_fp32.onnx
 ```
+
+## Weitere Modelle (optional): `models/smdnn/`
+
+Dieser Ordner gehört nicht zum Projekt. Eigene Freistellungsmodelle werden angeboten, wenn sie so heißen:
+
+`<Größe>[-ohne-stuhl][-raum].onnx`, zum Beispiel `240.onnx`, `360-ohne-stuhl.onnx`, `gross-360-raum.onnx`
+
+- `-ohne-stuhl`: ein Stuhl zählt zum Hintergrund
+- `-raum`: vergleicht mit einem Bild des leeren Raums
+
+Technisch erwartet: Eingang `image` (1 × 3 × Höhe × Breite, RGB, 0 bis 1, feste Größe), Ausgang `mask`
+(1 × 1 × Höhe × Breite, 0 bis 1). Modelle mit 6 Kanälen bekommen in den letzten dreien das Raumbild.
+
+Alle `.onnx`-Dateien sind von Git ausgeschlossen. Beachte die Lizenz der Modelle, die du verwendest.

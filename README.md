@@ -65,7 +65,17 @@ Links die große Live-Vorschau, rechts die Seitenleiste.
 | **Hintergrund** | Weichzeichnen und Stärke; Kacheln: „Original“ (echter Raum) oder eigenes Bild; „+“ fügt Bilder hinzu, „×“ entfernt sie |
 | **Elemente** | Logo (Sammlung, Größe, Deckkraft) und Namensschilder (Liste, neu, bearbeiten, löschen) |
 | **Bild** | Spiegeln, Auto-Zoom mit Stärke und Nachführtempo, Licht mit Zielhelligkeit und Stärke |
-| **Kamera** | Auswahl der Webcam, Kameraauflösung, Bildrate, Ausgabeauflösung, Grafikkarte für die KI oder „Keine“ (dann rechnet der Prozessor) |
+| **Kamera** | Auswahl der Webcam, Kameraauflösung, Bildrate, Ausgabeauflösung, KI-Modell (wenn weitere vorhanden sind, siehe unten), Grafikkarte für die KI oder „Keine“ (dann rechnet der Prozessor) |
+
+**KI-Modell:** Mitgeliefert wird keins; RVM lädst du beim Einrichten herunter. Liegen passende Dateien in
+`models/smdnn/`, kannst du zwischen **RVM** und **SMDNN** umschalten. Größe, **Stuhl entfernen** und
+**Raumabgleich** erscheinen nur, soweit die Dateien es hergeben. Wie sie heißen müssen, steht in
+[models/README.md](models/README.md).
+
+**Raumabgleich:** Das Modell vergleicht das Kamerabild mit deinem leeren Raum. Dafür nimmst du einmal ein
+**Raumbild** auf; bis dahin arbeitet das Modell ohne den Abgleich. Nach dem Klick hast du 10 Sekunden, um aus dem Bild zu gehen; ein Ton meldet, dass
+die Aufnahme fertig ist. Das Bild liegt nur auf deinem Rechner (`raumbild.png`, von Git ausgeschlossen). Nimm es neu
+auf, wenn du die Kamera umstellst oder sich der Raum deutlich ändert.
 
 Gespiegelt wird nur das Kamerabild; Hintergrundbild, Logo und Namensschild bleiben lesbar. Viele
 Videokonferenz-Apps spiegeln deine eigene Vorschau ohnehin, die anderen Teilnehmer sehen dich ungespiegelt.

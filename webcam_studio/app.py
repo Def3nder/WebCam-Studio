@@ -8,9 +8,10 @@ import numpy as np
 
 from .cameras import list_camera_names, open_camera
 from .config import PROJECT_DIR, Config, load_config
-from .engine import Pipeline, Studio
+from .engine import ROOM_FILE, Pipeline, Studio
 from .gpus import CPU, gpu_choices
-from .matting import Matting
+from .matting import load_matting
+from .models import active_model
 
 
 def run_headless(config: Config) -> None:
@@ -84,10 +85,14 @@ def benchmark(config: Config) -> None:
     height = config.matting_height or config.camera_height
     width = int(round(config.camera_width * height / config.camera_height))
     frame = np.random.randint(0, 256, (height, width, 3), dtype=np.uint8)
+    model = active_model(config, ROOM_FILE.is_file())
+    print(f"Modell: {model.path.name}")
     for gpu in gpu_choices(config.dml_device_id):
         label = f"dml_device_id {gpu.device_id} ({gpu.name})"
         try:
-            m = Matting(config.resolve(config.model_path), gpu.device_id, config.downsample_ratio)
+            m = load_matting(model.path, gpu.device_id, config.downsample_ratio)
+            if m.input_size:
+                frame = np.random.randint(0, 256, (*m.input_size[::-1], 3), dtype=np.uint8)
             m(frame)  # warm-up
             t = time.perf_counter()
             for _ in range(20):

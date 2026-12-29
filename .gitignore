@@ -4,7 +4,10 @@ __pycache__/
 *.pyc
 
 # Downloaded AI model (see models/README.md)
-models/*.onnx
+models/**/*.onnx
+
+# Picture of your empty room (taken in the camera tab)
+raumbild.png
 
 # Personal settings (created from example-config.json on first start)
 config.json

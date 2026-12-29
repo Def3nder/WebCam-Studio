@@ -30,7 +30,11 @@ class Config:
     output_height: int = 720
     virtual_camera: bool = True
 
+    model: str = "rvm"        # "rvm" (Robust Video Matting, model_path) | "smdnn" (files in models/smdnn, if any)
     model_path: str = "models/rvm_mobilenetv3_fp32.onnx"
+    smdnn_size: str = "360"
+    smdnn_remove_chair: bool = False  # the chair counts as background
+    smdnn_room: bool = False          # compare with the picture of the empty room (once it was taken)
     dml_device_id: int = 0  # graphics card for the AI; -1 = none, the processor computes
     matting_height: int = 360        # mask resolution (0 = full camera resolution)
     downsample_ratio: float = 0.5    # model-internal scale, relative to matting_height
@@ -101,7 +105,11 @@ def load_config(path: Path) -> Config:
         raise SystemExit(f"Unbekannte Einstellung(en) in {path.name}: {', '.join(unknown)}")
     if data.get("background_mode", "camera") not in ("camera", "image"):
         raise SystemExit(f'background_mode in {path.name} muss "camera" oder "image" sein.')
+    if data.get("model", "rvm") not in ("rvm", "smdnn"):
+        raise SystemExit(f'model in {path.name} muss "rvm" oder "smdnn" sein.')
     config = Config(**data)
+    if not config.resolve(config.model_path).is_file():
+        config.model_path = Config.model_path  # moved or deleted
     _fill_libraries(config)
     return config
 
