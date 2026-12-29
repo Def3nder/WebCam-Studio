@@ -67,9 +67,10 @@ Links die große Live-Vorschau, rechts die Seitenleiste.
 | **Bild** | Spiegeln, Auto-Zoom mit Stärke und Nachführtempo, Licht mit Zielhelligkeit und Stärke |
 | **Kamera** | Auswahl der Webcam, Kameraauflösung, Bildrate, Ausgabeauflösung, KI-Modell (wenn weitere vorhanden sind, siehe unten), Grafikkarte für die KI oder „Keine“ (dann rechnet der Prozessor) |
 
-**KI-Modell:** Mitgeliefert wird keins; RVM lädst du beim Einrichten herunter. Liegen passende Dateien in
-`models/smdnn/`, kannst du zwischen **RVM** und **SMDNN** umschalten. Größe, **Stuhl entfernen** und
-**Raumabgleich** erscheinen nur, soweit die Dateien es hergeben. Wie sie heißen müssen, steht in
+**KI-Modell:** Mitgeliefert wird keins; RVM lädst du beim Einrichten herunter. Zur Wahl stehen
+**RVM mobile** (schnell), **RVM Res** (die große Variante, falls geladen) und **SMDNN** (falls passende Dateien in
+`models/smdnn/` liegen). Darunter wählst du die **Größe**: Mehr zeichnet Haare und Kanten feiner und kostet mehr
+Rechenzeit. Bei SMDNN richten sich Größe, **Stuhl entfernen** und **Raumabgleich** nach den vorhandenen Dateien. Wie sie heißen müssen, steht in
 [models/README.md](models/README.md).
 
 **Raumabgleich:** Das Modell vergleicht das Kamerabild mit deinem leeren Raum. Dafür nimmst du einmal ein

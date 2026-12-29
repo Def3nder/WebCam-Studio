@@ -70,6 +70,7 @@ class Matting:
     """Robust Video Matting."""
 
     input_size = None  # any size
+    MIN_INNER_HEIGHT = 180  # the model shrinks its input by downsample_ratio; below this the outline gets coarse
     uses_room = False
 
     def __init__(self, model: _Model, downsample_ratio: float = 0.5):
@@ -82,6 +83,8 @@ class Matting:
         h, w = frame_bgr.shape[:2]
         if self._input is None or self._input.shape[2:] != (h, w):
             self._input = np.empty((1, 3, h, w), dtype=np.float32)
+            self._ratio = np.maximum(self.downsample_ratio, min(1.0, self.MIN_INNER_HEIGHT / h)).astype(np.float32)
+            self.reset()  # the remembered state only fits the size it was made with
         _write_input(frame_bgr, self._input[0])
         return self._input
 
@@ -101,7 +104,7 @@ class Matting:
                 "r2i": self.state[1],
                 "r3i": self.state[2],
                 "r4i": self.state[3],
-                "downsample_ratio": self.downsample_ratio,
+                "downsample_ratio": self._ratio,
             })
         return pha[0, 0]
 

@@ -12,6 +12,9 @@ from pathlib import Path
 
 from .config import Config
 
+# The published Robust Video Matting files, as written to model_path; the second is optional.
+RVM_FILES = {"models/rvm_mobilenetv3_fp32.onnx": "RVM mobile", "models/rvm_resnet50_fp32.onnx": "RVM Res"}
+RVM_HEIGHTS = (180, 240, 360, 480)  # offered for matting_height; the model itself takes any size
 SMDNN_FOLDER = "models/smdnn"
 _NAME = re.compile(r"(?P<size>(?:[a-zäöüß]+-)?\d+)(?P<chair>-ohne-stuhl)?(?P<room>-raum)?", re.IGNORECASE)
 
@@ -22,6 +25,11 @@ class Model:
     size: str = ""
     removes_chair: bool = False
     uses_room: bool = False
+
+
+def rvm_models(config: Config) -> list[tuple[str, str]]:
+    """(model_path, name) of the Robust Video Matting files that are there."""
+    return [(path, name) for path, name in RVM_FILES.items() if config.resolve(path).is_file()]
 
 
 def smdnn_models(config: Config) -> list[Model]:

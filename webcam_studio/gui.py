@@ -15,7 +15,7 @@ from .config import Config, save_config
 from .engine import Studio
 from .framing import MAX_VIEW_ZOOM, manual_crop
 from .gpus import gpu_choices, select_gpu
-from .models import of_size, size_label, sizes, smdnn_models
+from .models import RVM_HEIGHTS, of_size, rvm_models, size_label, sizes, smdnn_models
 from .studio_theme import ACCENT, BG, CARD, LIVE, MUTED, PANEL, TEXT, WARN, font, photo, px, setup
 from .widgets import Button, CardList, CircleButton, ScrollArea, Segment, TileGrid, entry, slider_row, switch_row
 
@@ -873,10 +873,10 @@ class StudioWindow:
                          "Befehl python -m webcam_studio --benchmark")
 
     def _model_section(self, page) -> None:
-        """Choice of the AI model. Only what the files in models/smdnn offer is shown (see _update_models)."""
+        """Choice of the AI model. Only what the files in models/ offer is shown (see _update_models)."""
         self.model_box = tk.Frame(page, bg=PANEL)
         self.model_box.pack(fill="x")
-        self.model_choice = Segment(self.model_box, [("rvm", "RVM"), ("smdnn", "SMDNN")], self._select_model)
+        self.model_choice = Segment(self.model_box, [("", "")], self._select_model)
         self.size_label = tk.Label(self.model_box, text="Größe", bg=PANEL, fg=MUTED, font=font(12), anchor="w")
         self.size_choice = Segment(self.model_box, [("", "")], self._select_size)
         self.chair_row = switch_row(self.model_box, "Stuhl entfernen",
@@ -896,11 +896,16 @@ class StudioWindow:
         for widget in self.model_box.winfo_children():
             widget.pack_forget()
         self.model_box.configure(height=1)  # an empty frame would keep its last height
-        if models:
-            self.model_choice.show([("rvm", "RVM"), ("smdnn", "SMDNN")], "smdnn" if smdnn else "rvm")
+        offered = rvm_models(c) + ([("smdnn", "SMDNN")] if models else [])
+        if len(offered) > 1:
+            self.model_choice.show(offered, "smdnn" if smdnn else c.model_path)
             self.model_choice.pack(fill="x", pady=(0, px(10)))
-        if smdnn and len(sizes(models)) > 1:
-            self.size_choice.show([(s, size_label(s)) for s in sizes(models)], variants[0].size)
+        if smdnn:
+            choices, chosen = [(s, size_label(s)) for s in sizes(models)], variants[0].size
+        else:
+            choices, chosen = [(str(h), str(h)) for h in RVM_HEIGHTS], str(c.matting_height)
+        if len(choices) > 1:
+            self.size_choice.show(choices, chosen)
             self.size_label.pack(fill="x", pady=(0, px(2)))
             self.size_choice.pack(fill="x", pady=(0, px(12)))
         if len({m.removes_chair for m in variants}) == 2:
@@ -912,11 +917,17 @@ class StudioWindow:
             self._update_room()
 
     def _select_model(self, key: str) -> None:
-        self.config.model = key
+        """key: "smdnn" or the path of a Robust Video Matting file."""
+        self.config.model = "smdnn" if key == "smdnn" else "rvm"
+        if key != "smdnn":
+            self.config.model_path = key
         self._model_changed()
 
     def _select_size(self, key: str) -> None:
-        self.config.smdnn_size = key
+        if self.config.model == "smdnn" and smdnn_models(self.config):
+            self.config.smdnn_size = key
+        else:
+            self.config.matting_height = int(key)
         self._model_changed()
 
     def _model_changed(self) -> None:
